@@ -11,20 +11,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: microsoft/setup-msbuild@v2
+      - name: Create temporary CI manifest signing certificate
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=CalDav Synchronizer Development Build' -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
+          "MANIFEST_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\development-publisher.cer" | Out-Null
       - name: Build Outlook add-in
         shell: pwsh
         run: |
-          msbuild CalDavSynchronizer/CalDavSynchronizer.csproj /restore /m /p:Configuration=Release /p:SignManifests=false /p:VisualStudioVersion=17.0
+          msbuild CalDavSynchronizer/CalDavSynchronizer.csproj /restore /m /p:Configuration=Release /p:SignManifests=true /p:ManifestCertificateThumbprint=$env:MANIFEST_THUMBPRINT /p:ManifestTimestampUrl= /p:VisualStudioVersion=17.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: custom-unsigned-addin
-          path: CalDavSynchronizer/bin/Release/
+          name: custom-development-addin
+          path: |
+            CalDavSynchronizer/bin/Release/
+            ${{ runner.temp }}/development-publisher.cer
           if-no-files-found: error
       - name: Build unit tests
         shell: pwsh
         run: |
-          msbuild CalDavSynchronizer.UnitTest/CalDavSynchronizer.UnitTests.csproj /restore /m /p:Configuration=Release /p:SignManifests=false /p:VisualStudioVersion=17.0
+          msbuild CalDavSynchronizer.UnitTest/CalDavSynchronizer.UnitTests.csproj /restore /m /p:Configuration=Release /p:SignManifests=true /p:ManifestCertificateThumbprint=$env:MANIFEST_THUMBPRINT /p:ManifestTimestampUrl= /p:VisualStudioVersion=17.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run unit tests
         shell: pwsh
