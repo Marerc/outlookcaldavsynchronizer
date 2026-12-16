@@ -17,6 +17,77 @@ using Rhino.Mocks;
 namespace CalDavSynchronizer.UnitTest.Implementation.Events
 {
     [TestFixture]
+    public class OutboundEventPolicyFixture
+    {
+        [TestCase(100, 0, false)]
+        [TestCase(99, 100, false)]
+        [TestCase(100, 100, true)]
+        [TestCase(101, 100, true)]
+        public void RecipientLimit(int count, int limit, bool expected)
+        {
+            Assert.That(EventEntityMapper.ReachesRecipientLimit(count, limit), Is.EqualTo(expected));
+        }
+
+        [TestCase("Normal, 大培训", "大培训", true)]
+        [TestCase("Normal; Training", "training", true)]
+        [TestCase("Training extra", "Training", false)]
+        [TestCase(null, "Training", false)]
+        [TestCase("Training", "", false)]
+        public void CategoryLimit(string categories, string configured, bool expected)
+        {
+            Assert.That(EventEntityMapper.MatchesSkipCategory(categories, configured), Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void Utf8SizeLimitUsesBytes()
+        {
+            Assert.That(EventEntityMapper.ExceedsKiB(new string('a', 1024), 1), Is.False);
+            Assert.That(EventEntityMapper.ExceedsKiB(new string('a', 1025), 1), Is.True);
+            Assert.That(EventEntityMapper.ExceedsKiB(new string('中', 342), 1), Is.True);
+            Assert.That(EventEntityMapper.ExceedsKiB(new string('中', 342), 0), Is.False);
+            Assert.That(EventEntityMapper.ExceedsKiB(null, 1), Is.False);
+        }
+
+        [Test]
+        public void ExistingConfigurationDefaultsToDisabled()
+        {
+            var serializer = new System.Xml.Serialization.XmlSerializer(typeof(EventMappingConfiguration));
+            using (var reader = new System.IO.StringReader("<EventMappingConfiguration><MapAttendees>true</MapAttendees></EventMappingConfiguration>"))
+            {
+                var config = (EventMappingConfiguration)serializer.Deserialize(reader);
+                Assert.That(config.MapAttendees, Is.True);
+                Assert.That(config.MaxRecipientCount, Is.Zero);
+                Assert.That(config.MaxBodyKiB, Is.Zero);
+                Assert.That(config.MaxHtmlKiB, Is.Zero);
+                Assert.That(config.MaxEventKiB, Is.Zero);
+                Assert.That(config.SkipAttendeesCategory, Is.Empty);
+                Assert.That(config.LogMappingPerformance, Is.False);
+            }
+        }
+
+        [Test]
+        public void NewSettingsSurviveXmlRoundTrip()
+        {
+            var serializer = new System.Xml.Serialization.XmlSerializer(typeof(EventMappingConfiguration));
+            var config = new EventMappingConfiguration { MaxRecipientCount = 100, MaxBodyKiB = 64, MaxHtmlKiB = 128, MaxEventKiB = 512, SkipAttendeesCategory = "大培训", LogMappingPerformance = true };
+            using (var writer = new System.IO.StringWriter())
+            {
+                serializer.Serialize(writer, config);
+                using (var reader = new System.IO.StringReader(writer.ToString()))
+                {
+                    var actual = (EventMappingConfiguration)serializer.Deserialize(reader);
+                    Assert.That(actual.MaxRecipientCount, Is.EqualTo(100));
+                    Assert.That(actual.MaxBodyKiB, Is.EqualTo(64));
+                    Assert.That(actual.MaxHtmlKiB, Is.EqualTo(128));
+                    Assert.That(actual.MaxEventKiB, Is.EqualTo(512));
+                    Assert.That(actual.SkipAttendeesCategory, Is.EqualTo("大培训"));
+                    Assert.That(actual.LogMappingPerformance, Is.True);
+                }
+            }
+        }
+    }
+
+    [TestFixture]
     public class ColorCategoryMapperFixture
     {
         private ColorCategoryMapper _mapper;

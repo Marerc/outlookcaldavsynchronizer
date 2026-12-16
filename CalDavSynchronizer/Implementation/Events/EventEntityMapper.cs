@@ -332,9 +332,21 @@ namespace CalDavSynchronizer.Implementation.Events
             }
         }
 
-        internal static bool ExceedsKiB(string value, int limit)
+        public static bool ExceedsKiB(string value, int limit)
         {
             return limit > 0 && value != null && System.Text.Encoding.UTF8.GetByteCount(value) > (long)limit * 1024;
+        }
+
+        public static bool MatchesSkipCategory(string categories, string configuredCategory)
+        {
+            return !string.IsNullOrWhiteSpace(configuredCategory) &&
+                (categories ?? "").Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Any(c => string.Equals(c.Trim(), configuredCategory.Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static bool ReachesRecipientLimit(int count, int limit)
+        {
+            return limit > 0 && count >= limit;
         }
 
         private bool ShouldSkipAttendees(AppointmentItem source, IEntitySynchronizationLogger logger)
@@ -342,9 +354,7 @@ namespace CalDavSynchronizer.Implementation.Events
             if (!_allowOutboundLimits)
                 return false;
             var category = _configuration.SkipAttendeesCategory;
-            if (!string.IsNullOrWhiteSpace(category) &&
-                (source.Categories ?? "").Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Any(c => string.Equals(c.Trim(), category.Trim(), StringComparison.OrdinalIgnoreCase)))
+            if (!string.IsNullOrWhiteSpace(category) && MatchesSkipCategory(source.Categories, category))
             {
                 logger.LogWarning("Organizer and attendees omitted by category policy.");
                 return true;
@@ -354,7 +364,7 @@ namespace CalDavSynchronizer.Implementation.Events
             using (var recipients = GenericComObjectWrapper.Create(source.Recipients))
             {
                 var count = recipients.Inner.Count;
-                if (count < _configuration.MaxRecipientCount)
+                if (!ReachesRecipientLimit(count, _configuration.MaxRecipientCount))
                     return false;
                 logger.LogWarning("Organizer and attendees omitted by recipient count policy.");
                 s_logger.InfoFormat("Outbound attendee mapping skipped: {0} recipients", count);
