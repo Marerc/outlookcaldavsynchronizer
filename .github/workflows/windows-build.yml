@@ -10,6 +10,8 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: microsoft/setup-msbuild@v2
       - name: Create temporary CI manifest signing certificate
         shell: pwsh
@@ -46,10 +48,36 @@ jobs:
           if (!(Test-Path -LiteralPath $runner)) { throw "Missing NUnit console runner: $runner" }
           & $runner $testAssembly '--result=TestResult.xml;format=nunit3'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare failing tests against unmodified upstream
+        if: failure()
+        shell: pwsh
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP 'upstream-baseline'
+          git worktree add --detach $baseline c7bb23187c6b3a409fcb1c9f2d9cb1160f759a69
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $baseline
+          try {
+            msbuild CalDavSynchronizer.UnitTest/CalDavSynchronizer.UnitTests.csproj /restore /m /p:Configuration=Release /p:SignManifests=true /p:ManifestCertificateThumbprint=$env:MANIFEST_THUMBPRINT /p:ManifestTimestampUrl= /p:VisualStudioVersion=17.0
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $runner = Join-Path $env:RUNNER_TEMP 'nunit-tools\NUnit.ConsoleRunner.3.17.0\tools\nunit3-console.exe'
+            $assembly = Join-Path $baseline 'CalDavSynchronizer.UnitTest\bin\Release\CalDavSynchronizer.UnitTest.dll'
+            $report = Join-Path $env:GITHUB_WORKSPACE 'BaselineTestResult.xml'
+            & $runner $assembly "--result=$report;format=nunit3"
+            Write-Host "Baseline test runner exit code: $LASTEXITCODE"
+            if (!(Test-Path $report)) { throw "Baseline test report missing" }
+            [xml]$baselineXml = Get-Content $report
+            [xml]$customXml = Get-Content (Join-Path $env:GITHUB_WORKSPACE 'TestResult.xml')
+            $baselineFailed = @($baselineXml.SelectNodes('//test-case[@result="Failed"]') | ForEach-Object { $_.fullname })
+            $customFailed = @($customXml.SelectNodes('//test-case[@result="Failed"]') | ForEach-Object { $_.fullname })
+            Write-Host "Baseline failed: $($baselineFailed.Count); custom failed: $($customFailed.Count)"
+            Compare-Object $baselineFailed $customFailed | Format-Table
+          } finally { Pop-Location }
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nunit-test-results
-          path: TestResult.xml
+          path: |
+            TestResult.xml
+            BaselineTestResult.xml
           if-no-files-found: warn
