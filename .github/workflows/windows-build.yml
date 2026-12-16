@@ -1,0 +1,35 @@
+name: Windows custom build
+on:
+  push:
+    branches: ['feature/sync-stability']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build Outlook add-in
+        shell: pwsh
+        run: |
+          msbuild CalDavSynchronizer/CalDavSynchronizer.csproj /restore /m /p:Configuration=Release /p:SignManifests=false /p:VisualStudioVersion=17.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: custom-unsigned-addin
+          path: CalDavSynchronizer/bin/Release/
+          if-no-files-found: error
+      - name: Build unit tests
+        shell: pwsh
+        run: |
+          msbuild CalDavSynchronizer.UnitTest/CalDavSynchronizer.UnitTests.csproj /restore /m /p:Configuration=Release /p:SignManifests=false /p:VisualStudioVersion=17.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $runner = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe'
+          & $runner (Get-ChildItem CalDavSynchronizer.UnitTest/bin/Release -Filter CalDavSynchronizer.UnitTests.dll -Recurse | Select-Object -First 1).FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

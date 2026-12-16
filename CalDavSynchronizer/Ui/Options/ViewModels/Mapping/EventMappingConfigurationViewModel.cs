@@ -78,6 +78,12 @@ namespace CalDavSynchronizer.Ui.Options.ViewModels.Mapping
             RegisterPropertyChangePropagation(_model, nameof(_model.InvertEventCategoryFilter), nameof(InvertEventCategoryFilter));
             RegisterPropertyChangePropagation(_model, nameof(_model.MapAttendees), nameof(MapAttendees));
             RegisterPropertyChangePropagation(_model, nameof(_model.MapAttendees), nameof(MapAttendees));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MaxRecipientCount), nameof(MaxRecipientCount));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MaxBodyKiB), nameof(MaxBodyKiB));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MaxHtmlKiB), nameof(MaxHtmlKiB));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MaxEventKiB), nameof(MaxEventKiB));
+            RegisterPropertyChangePropagation(_model, nameof(_model.SkipAttendeesCategory), nameof(SkipAttendeesCategory));
+            RegisterPropertyChangePropagation(_model, nameof(_model.LogMappingPerformance), nameof(LogMappingPerformance));
             RegisterPropertyChangePropagation(_model, nameof(_model.MapBody), nameof(MapBody));
             RegisterPropertyChangePropagation(_model, nameof(_model.MapRtfBodyToXAltDesc), nameof(MapRtfBodyToXAltDesc));
             RegisterPropertyChangePropagation(_model, nameof(_model.MapXAltDescToRtfBody), nameof(MapXAltDescToRtfBody));
@@ -224,6 +230,42 @@ namespace CalDavSynchronizer.Ui.Options.ViewModels.Mapping
         {
             get { return _model.MapAttendees; }
             set { _model.MapAttendees = value; }
+        }
+
+        public int MaxRecipientCount
+        {
+            get { return _model.MaxRecipientCount; }
+            set { _model.MaxRecipientCount = value; }
+        }
+
+        public int MaxBodyKiB
+        {
+            get { return _model.MaxBodyKiB; }
+            set { _model.MaxBodyKiB = value; }
+        }
+
+        public int MaxHtmlKiB
+        {
+            get { return _model.MaxHtmlKiB; }
+            set { _model.MaxHtmlKiB = value; }
+        }
+
+        public int MaxEventKiB
+        {
+            get { return _model.MaxEventKiB; }
+            set { _model.MaxEventKiB = value; }
+        }
+
+        public string SkipAttendeesCategory
+        {
+            get { return _model.SkipAttendeesCategory; }
+            set { _model.SkipAttendeesCategory = value; }
+        }
+
+        public bool LogMappingPerformance
+        {
+            get { return _model.LogMappingPerformance; }
+            set { _model.LogMappingPerformance = value; }
         }
 
         public bool MapBody

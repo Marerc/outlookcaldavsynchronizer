@@ -71,6 +71,17 @@
         </CheckBox>
       </StackPanel>
     </GroupBox>
+    <GroupBox Header="Outbound event performance and size limits">
+      <StackPanel>
+        <TextBlock TextWrapping="Wrap">Limits apply only to Outlook-to-server sync modes. Zero disables a numeric limit. Existing server events may require a new sync after changes.</TextBlock>
+        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxRecipientCount, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Skip organizer and attendees at recipient count" /></DockPanel>
+        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxBodyKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum plain text body (KiB; omit if exceeded)" /></DockPanel>
+        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxHtmlKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum HTML/RTF size (KiB; omit if exceeded)" /></DockPanel>
+        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxEventKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum serialized calendar size (KiB; reject if exceeded)" /></DockPanel>
+        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding SkipAttendeesCategory, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Skip organizer and attendees for category" /></DockPanel>
+        <CheckBox IsChecked="{Binding LogMappingPerformance}">Log mapping performance (no event content)</CheckBox>
+      </StackPanel>
+    </GroupBox>
     <GroupBox Header="{g:Localize Outlook Settings}">
       <StackPanel>
         <CheckBox ToolTip="{g:Localize Experimental mapping of the first category color of the appointment to the matching COLOR attribute of the event\&#x0a;Together with DAVdroid for Android you can map individual event colors from Android to Outlook \&#x0a;but not all calendar apps support it or can even crash (see \&#x0a;https://davdroid.bitfire.at/faq/entry/setting-event-colors-crash/)}" IsChecked="{Binding MapEventColorToCategory}"><g:Localize>Map event color to category</g:Localize></CheckBox>

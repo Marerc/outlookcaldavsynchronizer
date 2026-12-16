@@ -67,6 +67,7 @@ namespace CalDavSynchronizer.Implementation.Events
         private readonly string _localTimeZoneId;
         private readonly ITimeZone _configuredEventTimeZoneOrNull;
         private readonly EventMappingConfiguration _configuration;
+        private readonly bool _allowOutboundLimits;
         private readonly ITimeZoneCache _timeZoneCache;
         private readonly IOutlookTimeZones _outlookTimeZones;
         private readonly DocumentConverter _documentConverter;
@@ -81,11 +82,12 @@ namespace CalDavSynchronizer.Implementation.Events
             EventMappingConfiguration configuration,
             ITimeZone configuredEventTimeZoneOrNull,
             IOutlookTimeZones outlookTimeZones,
-            ICalendarResourceResolver calendarResourceResolver)
+            ICalendarResourceResolver calendarResourceResolver, bool allowOutboundLimits = false)
         {
             _calendarResourceResolver = calendarResourceResolver ?? throw new ArgumentNullException(nameof(calendarResourceResolver));
             _outlookEmailAddress = outlookEmailAddress;
             _configuration = configuration;
+            _allowOutboundLimits = allowOutboundLimits;
             _configuredEventTimeZoneOrNull = configuredEventTimeZoneOrNull;
             _outlookTimeZones = outlookTimeZones;
             _serverEmailUri = serverEmailAddress.ToString();
@@ -99,6 +101,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
         public async Task<IICalendar> Map1To2(IAppointmentItemWrapper sourceWrapper, IICalendar existingTargetCalender, IEntitySynchronizationLogger logger, IEventSynchronizationContext context)
         {
+            var mappingTimer = System.Diagnostics.Stopwatch.StartNew();
             var newTargetCalender = new iCalendar();
 
             ITimeZone startIcalTimeZone = null;
@@ -204,6 +207,8 @@ namespace CalDavSynchronizer.Implementation.Events
                 newTargetCalender.Events[i].Sequence = newSequenceNumber;
             }
 
+            if (_configuration.LogMappingPerformance)
+                s_logger.InfoFormat("Outbound event mapping: {0} ms, components={1}", mappingTimer.ElapsedMilliseconds, newTargetCalender.Events.Count);
             return newTargetCalender;
         }
 
@@ -258,19 +263,26 @@ namespace CalDavSynchronizer.Implementation.Events
 
             if (_configuration.MapBody)
             {
-                target.Description = CalendarDataPreprocessor.EncodeString(source.Body);
+                var plainBody = source.Body;
+                if (!_allowOutboundLimits || !ExceedsKiB(plainBody, _configuration.MaxBodyKiB))
+                    target.Description = CalendarDataPreprocessor.EncodeString(plainBody);
+                else
+                {
+                    logger.LogWarning("Oversized plain text body omitted by outbound size policy.");
+                    target.Description = "[Outlook description omitted by size policy]";
+                }
 
-                if (_configuration.MapRtfBodyToXAltDesc && !string.IsNullOrEmpty(source.Body))
+                if (_configuration.MapRtfBodyToXAltDesc && !string.IsNullOrEmpty(plainBody) && (!_allowOutboundLimits || !ExceedsKiB(plainBody, _configuration.MaxBodyKiB)))
                 {
                     var rtfBody = source.RTFBody as byte[];
-                    if (rtfBody != null)
+                    if (rtfBody != null && (!_allowOutboundLimits || _configuration.MaxHtmlKiB <= 0 || rtfBody.LongLength <= (long)_configuration.MaxHtmlKiB * 1024))
                     {
                         try
                         {
                             var rtfBodyString = System.Text.Encoding.Default.GetString(rtfBody);
 
                             var htmlBody = _documentConverter.ConvertRtfToHtml(rtfBodyString);
-                            if (!string.IsNullOrEmpty(htmlBody))
+                            if (!string.IsNullOrEmpty(htmlBody) && (!_allowOutboundLimits || !ExceedsKiB(htmlBody, _configuration.MaxHtmlKiB)))
                             {
                                 // Workaround to replace double with single quotes for attribute values since servers like SOGo remove them otherwise
                                 var fixedHtmlBody = htmlBody.Replace("\"", "'");
@@ -291,7 +303,7 @@ namespace CalDavSynchronizer.Implementation.Events
             target.Priority = CommonEntityMapper.MapPriority1To2(source.Importance);
 
 
-            if (_configuration.MapAttendees)
+            if (_configuration.MapAttendees && !ShouldSkipAttendees(source, logger))
             {
                 var organizerSet = await MapAttendees1To2(source, target, logger);
                 if (!organizerSet)
@@ -317,6 +329,36 @@ namespace CalDavSynchronizer.Implementation.Events
                 {
                     CommonEntityMapper.MapCustomProperties1To2(userPropertiesWrapper, target.Properties, _configuration.MapCustomProperties, _configuration.UserDefinedCustomPropertyMappings, logger, s_logger);
                 }
+            }
+        }
+
+        internal static bool ExceedsKiB(string value, int limit)
+        {
+            return limit > 0 && value != null && System.Text.Encoding.UTF8.GetByteCount(value) > (long)limit * 1024;
+        }
+
+        private bool ShouldSkipAttendees(AppointmentItem source, IEntitySynchronizationLogger logger)
+        {
+            if (!_allowOutboundLimits)
+                return false;
+            var category = _configuration.SkipAttendeesCategory;
+            if (!string.IsNullOrWhiteSpace(category) &&
+                (source.Categories ?? "").Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Any(c => string.Equals(c.Trim(), category.Trim(), StringComparison.OrdinalIgnoreCase)))
+            {
+                logger.LogWarning("Organizer and attendees omitted by category policy.");
+                return true;
+            }
+            if (_configuration.MaxRecipientCount <= 0)
+                return false;
+            using (var recipients = GenericComObjectWrapper.Create(source.Recipients))
+            {
+                var count = recipients.Inner.Count;
+                if (count < _configuration.MaxRecipientCount)
+                    return false;
+                logger.LogWarning("Organizer and attendees omitted by recipient count policy.");
+                s_logger.InfoFormat("Outbound attendee mapping skipped: {0} recipients", count);
+                return true;
             }
         }
 

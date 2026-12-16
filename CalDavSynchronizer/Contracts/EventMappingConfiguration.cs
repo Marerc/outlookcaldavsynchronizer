@@ -30,6 +30,12 @@ namespace CalDavSynchronizer.Contracts
         public bool MapClassPublicToSensitivityPrivate { get; set; }
         public bool MapSensitivityPublicToDefault { get; set; }
         public bool MapAttendees { get; set; }
+        public int MaxRecipientCount { get; set; } = 0;
+        public int MaxBodyKiB { get; set; } = 0;
+        public int MaxHtmlKiB { get; set; } = 0;
+        public int MaxEventKiB { get; set; } = 0;
+        public string SkipAttendeesCategory { get; set; } = "";
+        public bool LogMappingPerformance { get; set; } = false;
         public bool ScheduleAgentClient { get; set; }
         public bool SendNoAppointmentNotifications { get; set; }
         public bool OrganizerAsDelegate { get; set; }

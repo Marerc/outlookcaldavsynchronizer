@@ -42,6 +42,12 @@ namespace CalDavSynchronizer.Ui.Options.Models
         private bool _includeEmptyEventCategoryFilter;
         private bool _invertEventCategoryFilter;
         private bool _mapAttendees;
+        private int _maxRecipientCount;
+        private int _maxBodyKiB;
+        private int _maxHtmlKiB;
+        private int _maxEventKiB;
+        private string _skipAttendeesCategory;
+        private bool _logMappingPerformance;
         private bool _mapBody;
         private bool _mapRtfBodyToXAltDesc;
         private bool _mapXAltDescToRtfBody;
@@ -197,6 +203,42 @@ namespace CalDavSynchronizer.Ui.Options.Models
             set { CheckedPropertyChange(ref _mapAttendees, value); }
         }
 
+        public int MaxRecipientCount
+        {
+            get { return _maxRecipientCount; }
+            set { CheckedPropertyChange(ref _maxRecipientCount, value); }
+        }
+
+        public int MaxBodyKiB
+        {
+            get { return _maxBodyKiB; }
+            set { CheckedPropertyChange(ref _maxBodyKiB, value); }
+        }
+
+        public int MaxHtmlKiB
+        {
+            get { return _maxHtmlKiB; }
+            set { CheckedPropertyChange(ref _maxHtmlKiB, value); }
+        }
+
+        public int MaxEventKiB
+        {
+            get { return _maxEventKiB; }
+            set { CheckedPropertyChange(ref _maxEventKiB, value); }
+        }
+
+        public string SkipAttendeesCategory
+        {
+            get { return _skipAttendeesCategory; }
+            set { CheckedPropertyChange(ref _skipAttendeesCategory, value); }
+        }
+
+        public bool LogMappingPerformance
+        {
+            get { return _logMappingPerformance; }
+            set { CheckedPropertyChange(ref _logMappingPerformance, value); }
+        }
+
         public bool MapBody
         {
             get { return _mapBody; }
@@ -294,6 +336,12 @@ namespace CalDavSynchronizer.Ui.Options.Models
             _includeEmptyEventCategoryFilter = mappingConfiguration.IncludeEmptyEventCategoryFilter;
             _invertEventCategoryFilter = mappingConfiguration.InvertEventCategoryFilter;
             _mapAttendees = mappingConfiguration.MapAttendees;
+            _maxRecipientCount = mappingConfiguration.MaxRecipientCount;
+            _maxBodyKiB = mappingConfiguration.MaxBodyKiB;
+            _maxHtmlKiB = mappingConfiguration.MaxHtmlKiB;
+            _maxEventKiB = mappingConfiguration.MaxEventKiB;
+            _skipAttendeesCategory = mappingConfiguration.SkipAttendeesCategory;
+            _logMappingPerformance = mappingConfiguration.LogMappingPerformance;
             _mapBody = mappingConfiguration.MapBody;
             _mapRtfBodyToXAltDesc = mappingConfiguration.MapRtfBodyToXAltDesc;
             _mapXAltDescToRtfBody = mappingConfiguration.MapXAltDescToRtfBody;
@@ -337,6 +385,12 @@ namespace CalDavSynchronizer.Ui.Options.Models
                 IncludeEmptyEventCategoryFilter = _includeEmptyEventCategoryFilter,
                 InvertEventCategoryFilter = _invertEventCategoryFilter,
                 MapAttendees = _mapAttendees,
+                MaxRecipientCount = _maxRecipientCount,
+                MaxBodyKiB = _maxBodyKiB,
+                MaxHtmlKiB = _maxHtmlKiB,
+                MaxEventKiB = _maxEventKiB,
+                SkipAttendeesCategory = _skipAttendeesCategory,
+                LogMappingPerformance = _logMappingPerformance,
                 MapBody = _mapBody,
                 MapRtfBodyToXAltDesc = _mapRtfBodyToXAltDesc,
                 MapXAltDescToRtfBody = _mapXAltDescToRtfBody,
@@ -370,6 +424,11 @@ namespace CalDavSynchronizer.Ui.Options.Models
 
         public override bool Validate(StringBuilder errorMessageBuilder)
         {
+            if (MaxRecipientCount < 0 || MaxBodyKiB < 0 || MaxHtmlKiB < 0 || MaxEventKiB < 0)
+            {
+                errorMessageBuilder.AppendLine("- Event limits must be nonnegative (0 = disabled).");
+                return false;
+            }
             return ValidatePropertyMappings(errorMessageBuilder, Mappings);
         }
 

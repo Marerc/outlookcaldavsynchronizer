@@ -1,0 +1,3 @@
+# Experimental outbound sync controls
+
+All numeric limits default to zero (disabled). Recipient threshold is inclusive. Category matching ignores case. Plain body/HTML limits omit content rather than truncating Unicode. Whole resource limit rejects upload; it does not drop recurrence exceptions. Controls apply only to one-way Outlook-to-server modes; diagnostic logging is independent. Existing events may need to be resynchronized after changing mapping settings. Do not reset replication state without backup. Build output is unsigned and not an installer. Remaining work: progressive total-size fallback, custom property limits, persistent 507 backoff, profile conflict detection, installer signing and integration testing.

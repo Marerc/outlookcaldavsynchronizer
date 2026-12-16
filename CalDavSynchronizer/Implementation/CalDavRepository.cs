@@ -58,6 +58,8 @@ namespace CalDavSynchronizer.Implementation
         private readonly IDateTimeRangeProvider _dateTimeRangeProvider;
         private readonly bool _deleteAndCreateOnUpdateError403;
         private readonly IEqualityComparer<string> _versionComparer;
+        private readonly int _maxEventKiB;
+        private readonly bool _logPerformance;
 
 
         public CalDavRepository(
@@ -66,11 +68,13 @@ namespace CalDavSynchronizer.Implementation
             CalDavRepository.EntityType entityType,
             IDateTimeRangeProvider dateTimeRangeProvider,
             bool deleteAndCreateOnUpdateError403,
-            IEqualityComparer<string> versionComparer)
+            IEqualityComparer<string> versionComparer, int maxEventKiB = 0, bool logPerformance = false)
         {
             if (versionComparer == null) throw new ArgumentNullException(nameof(versionComparer));
             _deleteAndCreateOnUpdateError403 = deleteAndCreateOnUpdateError403;
             _versionComparer = versionComparer;
+            _maxEventKiB = maxEventKiB;
+            _logPerformance = logPerformance;
             _calDavDataAccess = calDavDataAccess;
             _calendarSerializer = calendarSerializer;
             _entityType = entityType;
@@ -268,7 +272,17 @@ namespace CalDavSynchronizer.Implementation
 
         private string SerializeCalendar(IICalendar calendar)
         {
-            return _calendarSerializer.SerializeToString(calendar);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var payload = _calendarSerializer.SerializeToString(calendar);
+            if (_entityType == CalDavRepository.EntityType.Event && (_maxEventKiB > 0 || _logPerformance))
+            {
+                var bytes = System.Text.Encoding.UTF8.GetByteCount(payload);
+                if (_logPerformance)
+                    s_logger.InfoFormat("Calendar serialization: {0} bytes, {1} ms", bytes, timer.ElapsedMilliseconds);
+                if (_maxEventKiB > 0 && bytes > (long)_maxEventKiB * 1024)
+                    throw new InvalidOperationException("Serialized calendar exceeds configured outbound event size limit; no data uploaded.");
+            }
+            return payload;
         }
 
         private static bool TryDeserializeCalendar(

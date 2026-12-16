@@ -392,6 +392,8 @@ namespace CalDavSynchronizer.Scheduling
                     : new DateTimeRangeProvider(options.DaysToSynchronizeInThePast, options.DaysToSynchronizeInTheFuture);
 
             var mappingParameters = GetMappingParameters(options, profileType.CreateEventMappingConfiguration);
+            var allowOutboundLimits = options.SynchronizationMode == SynchronizationMode.ReplicateOutlookIntoServer ||
+                                      options.SynchronizationMode == SynchronizationMode.MergeOutlookIntoServer;
 
             var atypeRepository = new OutlookEventRepository(
                 _outlookSession,
@@ -414,7 +416,7 @@ namespace CalDavSynchronizer.Scheduling
                 CalDavRepository.EntityType.Event,
                 dateTimeRangeProvider,
                 options.ServerAdapterType == ServerAdapterType.WebDavHttpClientBasedWithGoogleOAuth,
-                btypeVersionComparer);
+                btypeVersionComparer, allowOutboundLimits ? mappingParameters.MaxEventKiB : 0, mappingParameters.LogMappingPerformance);
 
             componentsToFill.CalDavRepository = btypeRepository;
 
@@ -435,7 +437,7 @@ namespace CalDavSynchronizer.Scheduling
                 mappingParameters,
                 configuredEventTimeZoneOrNull,
                 _outlookSession.TimeZones,
-                new CalendarResourceResolver(calDavDataAccess));
+                new CalendarResourceResolver(calDavDataAccess), allowOutboundLimits);
 
             var outlookEventRelationDataFactory = new OutlookEventRelationDataFactory();
 
