@@ -87,7 +87,6 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   |   |   NullQueryOutlookFolderStrategy
 |   |   |   |   |   OutlookSessionStub
 |   |   |   BatchEntityRepositoryAdapter<WebResourceName, String, vCard, DistributionListSychronizationContext>
-|   |   |   DateTimeEqualityComparer
 |   |   |   |   ExceptionHandlingStrategy
 |   |   |   |   TypeFilteringVCardRepositoryDecorator<DistributionListSychronizationContext>
 |   |   |   |   |   CardDavRepository<DistributionListSychronizationContext>
@@ -99,6 +98,7 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   |   |   |   |   |   vCardStandardWriter
 |   |   |   |   |   |   VCardTypeCache
 |   |   |   |   |   |   |   VCardTypeCacheDataAccess
+|   |   |   DateTimeEqualityComparer
 |   |   |   DistListEntityMatchDataFactory
 |   |   |   DistListRelationDataFactory
 |   |   |   EntityRelationDataAccess<String, DateTime, DistListRelationData, WebResourceName, String>

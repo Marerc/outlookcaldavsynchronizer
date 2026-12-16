@@ -77,9 +77,9 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   |   |   NullQueryOutlookFolderStrategy
 |   |   |   |   |   OutlookSessionStub
 |   |   |   BatchEntityRepositoryAdapter<WebResourceName, String, DistributionList, DistributionListSychronizationContext>
-|   |   |   DateTimeEqualityComparer
 |   |   |   |   ExceptionHandlingStrategy
 |   |   |   |   SogoDistributionListRepository
+|   |   |   DateTimeEqualityComparer
 |   |   |   DistListEntityMatchDataFactory
 |   |   |   DistListRelationDataFactory
 |   |   |   EntityRelationDataAccess<String, DateTime, DistListRelationData, WebResourceName, String>
