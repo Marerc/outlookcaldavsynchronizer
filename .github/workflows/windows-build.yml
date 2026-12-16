@@ -37,7 +37,19 @@ jobs:
       - name: Run unit tests
         shell: pwsh
         run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          $runner = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe'
-          & $runner (Get-ChildItem CalDavSynchronizer.UnitTest/bin/Release -Filter CalDavSynchronizer.UnitTests.dll -Recurse | Select-Object -First 1).FullName
+          $testAssembly = Join-Path $env:GITHUB_WORKSPACE 'CalDavSynchronizer.UnitTest\bin\Release\CalDavSynchronizer.UnitTest.dll'
+          if (!(Test-Path -LiteralPath $testAssembly)) { throw "Missing test assembly: $testAssembly" }
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'nunit-tools'
+          nuget install NUnit.ConsoleRunner -Version 3.17.0 -OutputDirectory $toolsDir -NonInteractive
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runner = Join-Path $toolsDir 'NUnit.ConsoleRunner.3.17.0\tools\nunit3-console.exe'
+          if (!(Test-Path -LiteralPath $runner)) { throw "Missing NUnit console runner: $runner" }
+          & $runner $testAssembly '--result=TestResult.xml;format=nunit3'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nunit-test-results
+          path: TestResult.xml
+          if-no-files-found: warn
