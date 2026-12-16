@@ -48,6 +48,24 @@ jobs:
           if (!(Test-Path -LiteralPath $runner)) { throw "Missing NUnit console runner: $runner" }
           & $runner $testAssembly '--result=TestResult.xml;format=nunit3'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build MSI and setup bootstrapper
+        shell: pwsh
+        run: ./scripts/Build-Installer.ps1
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: CalDavSynchronizer-custom-4.7.2-installer
+          path: installer-output/
+          if-no-files-found: error
+      - name: Upload installer build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-build-log
+          path: |
+            installer-build.log
+            installer-extract.log
+          if-no-files-found: warn
       - name: Compare failing tests against unmodified upstream
         if: failure()
         shell: pwsh
