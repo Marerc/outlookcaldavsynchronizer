@@ -236,7 +236,7 @@ namespace CalDavSynchronizer.Implementation
                 }
                 catch (WebDavClientException ex)
                 {
-                    if (_deleteAndCreateOnUpdateError403 && ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                    if (_deleteAndCreateOnUpdateError403 && ex.StatusCode == System.Net.HttpStatusCode.Forbidden && _entityType != CalDavRepository.EntityType.Event)
                     {
                         s_logger.Warn("Server returned '403' ('Forbidden') for update, trying Delete and Recreate instead...");
                         logger.LogWarning("Server returned '403' ('Forbidden') for update, trying Delete and Recreate instead...");
@@ -278,6 +278,7 @@ namespace CalDavSynchronizer.Implementation
         private async Task<EntityVersion<WebResourceName, string>> WriteWithSizeRetry(IICalendar calendar, Func<string, Task<EntityVersion<WebResourceName, string>>> write)
         {
             var payload = SerializeCalendar(calendar);
+            FieldMappingProtection.ProtectBeforeOutbound(calendar);
             try
             {
                 return await write(payload);
@@ -288,6 +289,7 @@ namespace CalDavSynchronizer.Implementation
                 if (System.Text.Encoding.UTF8.GetByteCount(reduced) >= System.Text.Encoding.UTF8.GetByteCount(payload))
                     throw;
                 s_logger.Warn("Retrying oversized calendar once with a smaller optional payload after HTTP 507.");
+                FieldMappingProtection.ProtectBeforeOutbound(calendar);
                 return await write(reduced);
             }
         }

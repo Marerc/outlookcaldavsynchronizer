@@ -248,6 +248,7 @@ namespace CalDavSynchronizer.Implementation.Events
             entityToUpdate = await entityModifier(entityToUpdate);
             entityToUpdate.Inner.Save();
             FieldMappingProtection.CommitIncoming(entityToUpdate);
+            ManagedEventAttachments.CommitIncoming(entityToUpdate);
             context.DuplicateEventCleaner.AnnounceAppointment(AppointmentSlim.FromAppointmentItem(entityToUpdate.Inner));
 
             var newAppointmentId = new AppointmentId(entityToUpdate.Inner.EntryID, entityToUpdate.Inner.GlobalAppointmentID);
@@ -298,6 +299,7 @@ namespace CalDavSynchronizer.Implementation.Events
                     {
                         initializedWrapper.SaveAndReload();
                         FieldMappingProtection.CommitIncoming(initializedWrapper);
+                        ManagedEventAttachments.CommitIncoming(initializedWrapper);
                         context.DuplicateEventCleaner.AnnounceAppointment(AppointmentSlim.FromAppointmentItem(initializedWrapper.Inner));
                         var result = new EntityVersion<AppointmentId, DateTime>(
                             new AppointmentId(initializedWrapper.Inner.EntryID, initializedWrapper.Inner.GlobalAppointmentID),

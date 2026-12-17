@@ -356,7 +356,9 @@ namespace CalDavSynchronizer.Implementation.Events
                         continue;
                     }
                     var candidates = batch.Files.Where(x => !used.Contains(x) && string.Equals(x.Name, link.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
-                    if (!CanChangeLinkedAttachment(link.Hash, remote.Hash, batch.Complete && remoteComplete) || candidates.Length > 1)
+                    var sharedWithException = calendar.Events.Where(e => e.RecurrenceID != null)
+                        .SelectMany(e => e.Attachments).Any(a => ManagedId(a) == link.Id);
+                    if (sharedWithException || !CanChangeLinkedAttachment(link.Hash, remote.Hash, batch.Complete && remoteComplete) || candidates.Length > 1)
                     {
                         foreach (var candidate in candidates) used.Add(candidate);
                         Warn(logger, "Attachment change is ambiguous or excluded; existing file retained.");
@@ -427,95 +429,244 @@ namespace CalDavSynchronizer.Implementation.Events
             return result;
         }
 
-        public static async Task Import(IEvent source, AppointmentItem target, EventMappingConfiguration config, CalDavDataAccess transport, IEntitySynchronizationLogger logger, AttachmentLinkStore store = null)
+        private sealed class PendingLinkWrite
         {
-            if (!config.MapAttachments || !config.MapRegularAttachments || transport == null || source.Attachments.Count == 0)
+            public AttachmentLinkStore Store;
+            public string Uid;
+            public List<AttachmentLink> Links;
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IAppointmentItemWrapper, PendingLinkWrite> IncomingLinkWrites =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<IAppointmentItemWrapper, PendingLinkWrite>();
+
+        public static void CommitIncoming(IAppointmentItemWrapper wrapper)
+        {
+            PendingLinkWrite pending;
+            if (!IncomingLinkWrites.TryGetValue(wrapper, out pending))
                 return;
+            try { pending.Store.Save(pending.Uid, pending.Links); }
+            catch (System.Exception ex) { Warn(null, "Could not save attachment mapping metadata.", ex); }
+            finally { IncomingLinkWrites.Remove(wrapper); }
+        }
 
-            // Hash the existing files using the same extraction path as outbound mapping.
-            var scratch = new iCalendar();
-            Collect(target, scratch, config, logger);
-            Batch localBatch;
-            if (!Pending.TryGetValue(scratch, out localBatch))
-                localBatch = new Batch { Complete = false };
-            var local = localBatch.Files;
-            Pending.Remove(scratch);
-            var links = store == null ? new List<AttachmentLink>() : store.Read(source.UID);
-            var localHashes = new HashSet<string>(local.Select(p => p.Hash), StringComparer.Ordinal);
-            var localNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var collection = GenericComObjectWrapper.Create(target.Attachments))
-            {
-                for (int i = 1; i <= collection.Inner.Count; i++)
-                    using (var attachment = GenericComObjectWrapper.Create(collection.Inner[i]))
-                        localNames.Add(attachment.Inner.FileName);
-            }
-            long total = 0;
-            int count = 0;
-            foreach (var remote in source.Attachments)
-            {
-                if (!IsManaged(remote))
-                    continue;
-                string directory = null;
-                try
-                {
-                    var maxSingle = config.MaxAttachmentKiB > 0 ? (long)config.MaxAttachmentKiB * 1024 : 64L * 1024 * 1024;
-                    var remaining = config.MaxTotalAttachmentKiB > 0 ? (long)config.MaxTotalAttachmentKiB * 1024 - total : maxSingle;
-                    if (remaining <= 0 || (config.MaxAttachmentCount > 0 && count >= config.MaxAttachmentCount))
-                        break;
-                    var bytes = await transport.DownloadManagedAttachment(remote.Uri, Math.Min(maxSingle, remaining));
-                    var hash = HashBytes(bytes);
-                    var name = AttachmentName(remote);
-                    var id = ManagedId(remote);
-                    if (localHashes.Contains(hash))
-                    {
-                        if (!links.Any(l => l.Id == id) && local.Any(l => l.Hash == hash && string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase)))
-                            links.Add(new AttachmentLink { Id = id, Hash = hash, Name = name });
-                        continue;
-                    }
-                    // Never overwrite an existing Outlook file merely because names match.
-                    if (localNames.Contains(name))
-                    {
-                        Warn(logger, "Existing Outlook attachment retained; same-name attachment requires reconciliation.");
-                        continue;
-                    }
-                    if (!FitsLimits(bytes.LongLength, total, count, config))
-                        continue;
-                    directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
-                    System.IO.Directory.CreateDirectory(directory);
-                    var invalid = System.IO.Path.GetInvalidFileNameChars();
-                    name = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).TrimEnd('.', ' ');
-                    if (string.IsNullOrWhiteSpace(name) || name == "." || name == "..")
-                        name = "attachment.bin";
-                    var path = System.IO.Path.Combine(directory, name);
-                    System.IO.File.WriteAllBytes(path, bytes);
-                    using (var attachments = GenericComObjectWrapper.Create(target.Attachments))
-                    using (var added = GenericComObjectWrapper.Create(attachments.Inner.Add(path, OlAttachmentType.olByValue, Type.Missing, name)))
-                    {
-                    }
-                    localHashes.Add(hash);
-                    localNames.Add(name);
-                    if (!links.Any(l => l.Id == id))
-                        links.Add(new AttachmentLink { Id = id, Hash = hash, Name = name });
-                    total += bytes.LongLength;
-                    count++;
-                }
-                catch (System.Exception ex)
-                {
-                    Warn(logger, "Managed attachment download/import failed; Outlook event retained.", ex);
-                }
-                finally
-                {
-                    if (directory != null)
-                        try { System.IO.Directory.Delete(directory, true); } catch (System.Exception) { }
-                }
+        private static string SafeFileName(string name)
+        {
+            var invalid = System.IO.Path.GetInvalidFileNameChars();
+            name = new string((name ?? "").Select(c => invalid.Contains(c) ? '_' : c).ToArray()).TrimEnd('.', ' ');
+            var stem = System.IO.Path.GetFileNameWithoutExtension(name).ToUpperInvariant();
+            if (string.IsNullOrWhiteSpace(name) || stem == "CON" || stem == "PRN" || stem == "AUX" ||
+                stem == "NUL" || System.Text.RegularExpressions.Regex.IsMatch(stem, @"^(COM|LPT)[1-9]$"))
+                return "attachment.bin";
+            return name;
+        }
 
-            }
-            if (store != null)
+        private static void AddLocalFile(AppointmentItem target, RemoteFile remote)
+        {
+            var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            try
             {
-                try { store.Save(source.UID, links); }
-                catch (System.Exception ex) { Warn(logger, "Could not save attachment mapping metadata.", ex); }
+                System.IO.Directory.CreateDirectory(directory);
+                var name = SafeFileName(remote.Name);
+                var path = System.IO.Path.Combine(directory, name);
+                System.IO.File.WriteAllBytes(path, remote.Bytes);
+                using (var attachments = GenericComObjectWrapper.Create(target.Attachments))
+                using (var added = GenericComObjectWrapper.Create(attachments.Inner.Add(path, OlAttachmentType.olByValue, Type.Missing, name)))
+                { }
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(directory))
+                    try { System.IO.Directory.Delete(directory, true); } catch (System.Exception) { }
             }
         }
+
+        private static bool DeleteVerifiedLocalFile(AppointmentItem target, Payload expected)
+        {
+            // Never remove a CID image from the original Outlook message body.
+            if (expected.Embedded) return false;
+            var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            try
+            {
+                System.IO.Directory.CreateDirectory(directory);
+                var path = System.IO.Path.Combine(directory, "verify");
+                using (var attachments = GenericComObjectWrapper.Create(target.Attachments))
+                {
+                    // Indices can shift after a preceding removal. Locate the unique file again.
+                    int found = 0;
+                    for (int i = 1; i <= attachments.Inner.Count; i++)
+                    {
+                        using (var item = GenericComObjectWrapper.Create(attachments.Inner[i]))
+                        {
+                            if (!string.Equals(item.Inner.FileName, expected.Name, StringComparison.OrdinalIgnoreCase) ||
+                                item.Inner.Size > 64L * 1024 * 1024 ||
+                                !string.IsNullOrWhiteSpace(ReadString(item.Inner, "0x3712001F")))
+                                continue;
+                            if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                            item.Inner.SaveAsFile(path);
+                            if (new System.IO.FileInfo(path).Length > 64L * 1024 * 1024 ||
+                                HashBytes(System.IO.File.ReadAllBytes(path)) != expected.Hash)
+                                continue;
+                            if (found != 0) return false;
+                            found = i;
+                        }
+                    }
+                    if (found == 0) return false;
+                    using (var item = GenericComObjectWrapper.Create(attachments.Inner[found]))
+                        item.Inner.Delete();
+                    return true;
+                }
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(directory))
+                    try { System.IO.Directory.Delete(directory, true); } catch (System.Exception) { }
+            }
+        }
+
+        public static async Task Import(IEvent source, IAppointmentItemWrapper wrapper, EventMappingConfiguration config, CalDavDataAccess transport, IEntitySynchronizationLogger logger, AttachmentLinkStore store = null)
+        {
+            if (!config.MapAttachments || !config.MapRegularAttachments || transport == null)
+                return;
+            var target = wrapper.Inner;
+            try
+            {
+                var scratch = new iCalendar();
+                Collect(target, scratch, config, logger);
+                Batch localBatch;
+                if (!Pending.TryGetValue(scratch, out localBatch))
+                    localBatch = new Batch { Complete = false };
+                Pending.Remove(scratch);
+                var local = localBatch.Files;
+                var links = store == null ? new List<AttachmentLink>() : store.Read(source.UID);
+                var remoteFiles = new List<RemoteFile>();
+                var remoteComplete = true;
+                long total = 0;
+                foreach (var remote in source.Attachments)
+                {
+                    try
+                    {
+                        if (!IsManaged(remote))
+                        {
+                            remoteComplete = false;
+                            continue;
+                        }
+                        var maxSingle = config.MaxAttachmentKiB > 0 ? Math.Min(64L * 1024 * 1024, (long)config.MaxAttachmentKiB * 1024) : 64L * 1024 * 1024;
+                        var remaining = config.MaxTotalAttachmentKiB > 0 ? (long)config.MaxTotalAttachmentKiB * 1024 - total : maxSingle;
+                        if (remaining <= 0 || !FitsLimits(0, total, remoteFiles.Count, config))
+                        {
+                            remoteComplete = false;
+                            break;
+                        }
+                        var bytes = await transport.DownloadManagedAttachment(remote.Uri, Math.Min(maxSingle, remaining));
+                        if (!FitsLimits(bytes.LongLength, total, remoteFiles.Count, config))
+                        {
+                            remoteComplete = false;
+                            continue;
+                        }
+                        remoteFiles.Add(new RemoteFile { Id = ManagedId(remote), Name = SafeFileName(AttachmentName(remote)), Hash = HashBytes(bytes), Bytes = bytes });
+                        total += bytes.LongLength;
+                    }
+                    catch (System.Exception ex)
+                    {
+                        remoteComplete = false;
+                        Warn(logger, "Managed attachment download failed; existing files retained.", ex);
+                    }
+                }
+
+                var used = new HashSet<RemoteFile>();
+                foreach (var link in links.ToArray())
+                {
+                    var locals = local.Where(p => string.Equals(p.Name, link.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+                    var old = locals.Length == 1 && locals[0].Hash == link.Hash ? locals[0] : null;
+                    var matches = remoteFiles.Where(p => p.Id == link.Id).ToArray();
+                    var remote = matches.Length == 1 ? matches[0] : null;
+                    if (matches.Length > 1) remoteComplete = false;
+                    if (remote == null && remoteComplete)
+                    {
+                        // RFC 8607 updates can allocate a new managed ID. Match a unique,
+                        // unlinked replacement with the previous filename conservatively.
+                        var replacements = remoteFiles.Where(p => !used.Contains(p) &&
+                            !links.Any(l => l.Id == p.Id) &&
+                            string.Equals(p.Name, link.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+                        if (replacements.Length == 1) remote = replacements[0];
+                        else if (replacements.Length > 1) remoteComplete = false;
+                    }
+                    if (remote != null)
+                    {
+                        used.Add(remote);
+                        if (old != null && remote.Hash == link.Hash)
+                        {
+                            link.Id = remote.Id;
+                            continue;
+                        }
+                        if (old == null || old.Embedded ||
+                            !CanChangeLinkedAttachment(link.Hash, old.Hash, localBatch.Complete && remoteComplete))
+                        {
+                            if (remote.Hash != link.Hash)
+                                Warn(logger, "Local attachment changed, excluded or embedded; remote replacement not applied.");
+                            continue;
+                        }
+                        // Add first so a failed download/import cannot destroy the old file.
+                        AddLocalFile(target, remote);
+                        if (!DeleteVerifiedLocalFile(target, old))
+                        {
+                            Warn(logger, "Replacement added but old attachment could not be safely removed.");
+                            continue;
+                        }
+                        local.Remove(old);
+                        link.Id = remote.Id;
+                        link.Hash = remote.Hash;
+                        link.Name = remote.Name;
+                    }
+                    else if (remoteComplete && localBatch.Complete)
+                    {
+                        if (old != null && !old.Embedded && DeleteVerifiedLocalFile(target, old))
+                        {
+                            local.Remove(old);
+                            links.Remove(link);
+                        }
+                        else if (locals.Length == 0)
+                            links.Remove(link);
+                        else
+                            Warn(logger, "Remote attachment removed; changed or embedded Outlook attachment retained.");
+                    }
+                }
+
+                foreach (var remote in remoteFiles.Where(p => !used.Contains(p)))
+                {
+                    if (local.Any(p => p.Hash == remote.Hash && string.Equals(p.Name, remote.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (!links.Any(l => l.Id == remote.Id))
+                            links.Add(new AttachmentLink { Id = remote.Id, Hash = remote.Hash, Name = remote.Name });
+                        continue;
+                    }
+                    // Unlinked collisions are never resolved by overwriting.
+                    bool nameExists = false;
+                    using (var attachments = GenericComObjectWrapper.Create(target.Attachments))
+                    {
+                        for (int i = 1; i <= attachments.Inner.Count; i++)
+                            using (var item = GenericComObjectWrapper.Create(attachments.Inner[i]))
+                                if (string.Equals(item.Inner.FileName, remote.Name, StringComparison.OrdinalIgnoreCase)) nameExists = true;
+                    }
+                    if (nameExists)
+                    {
+                        Warn(logger, "Unlinked same-name Outlook attachment retained.");
+                        continue;
+                    }
+                    AddLocalFile(target, remote);
+                    links.Add(new AttachmentLink { Id = remote.Id, Hash = remote.Hash, Name = remote.Name });
+                }
+                if (store != null)
+                {
+                    IncomingLinkWrites.Remove(wrapper);
+                    IncomingLinkWrites.Add(wrapper, new PendingLinkWrite { Store = store, Uid = source.UID, Links = links });
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Warn(logger, "Managed attachment import/reconciliation failed; event retained.", ex);
+            }
+        }
+
     }
 
 
@@ -535,6 +686,8 @@ namespace CalDavSynchronizer.Implementation.Events
         private sealed class Outgoing
         {
             public FieldMappingProtection Store;
+            public bool MapBody;
+            public bool MapAttendees;
             public HashSet<string> ServerOwnedBodies = new HashSet<string>(StringComparer.Ordinal);
         }
         private sealed class Incoming
@@ -636,14 +789,14 @@ namespace CalDavSynchronizer.Implementation.Events
             }
         }
 
-        public void PrepareOutbound(IICalendar calendar, IICalendar existing)
+        public void PrepareOutbound(IICalendar calendar, IICalendar existing, EventMappingConfiguration config)
         {
-            var pending = new Outgoing { Store = this };
+            var pending = new Outgoing { Store = this, MapBody = config.MapBody, MapAttendees = config.MapAttendees };
             foreach (var item in calendar.Events)
             {
                 int state = Get(item);
                 var remote = existing.Events.FirstOrDefault(e => Key(e) == Key(item));
-                if ((state & ServerBody) != 0)
+                if ((state & ServerBody) != 0 || (!pending.MapBody && (state & OutlookBody) != 0))
                 {
                     pending.ServerOwnedBodies.Add(Key(item));
                     if (remote != null)
@@ -656,7 +809,7 @@ namespace CalDavSynchronizer.Implementation.Events
                     item.Properties.Remove("X-CDS-OMITTED-BODY");
                     item.Properties.Remove("X-CDS-OMITTED-RICH-BODY");
                 }
-                if ((state & ServerAttendees) != 0 && remote != null)
+                if (((state & ServerAttendees) != 0 || (!pending.MapAttendees && (state & OutlookAttendees) != 0)) && remote != null)
                 {
                     item.Attendees = remote.Attendees;
                     item.Organizer = remote.Organizer;
@@ -673,6 +826,25 @@ namespace CalDavSynchronizer.Implementation.Events
             return OutgoingWrites.TryGetValue(calendar, out pending) && pending.ServerOwnedBodies.Contains(Key(item));
         }
 
+        public static void ProtectBeforeOutbound(IICalendar calendar)
+        {
+            Outgoing pending;
+            if (!OutgoingWrites.TryGetValue(calendar, out pending))
+                return;
+            var changes = new Dictionary<string, int>();
+            foreach (var item in calendar.Events)
+            {
+                var state = pending.Store.Get(item);
+                var next = state;
+                if (pending.MapBody && HasBodyMarker(item))
+                    next = Transition(next, OutlookBody, ServerBody, true, true);
+                if (pending.MapAttendees && item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"))
+                    next = Transition(next, OutlookAttendees, ServerAttendees, true, true);
+                if (next != state) changes[Key(item)] = next;
+            }
+            if (changes.Count > 0) pending.Store.Persist(changes);
+        }
+
         public static void CommitOutbound(IICalendar calendar)
         {
             Outgoing pending;
@@ -682,8 +854,10 @@ namespace CalDavSynchronizer.Implementation.Events
             foreach (var item in calendar.Events)
             {
                 var state = pending.Store.Get(item);
-                state = Transition(state, OutlookBody, ServerBody, true, HasBodyMarker(item));
-                state = Transition(state, OutlookAttendees, ServerAttendees, true, item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"));
+                if (pending.MapBody)
+                    state = Transition(state, OutlookBody, ServerBody, true, HasBodyMarker(item));
+                if (pending.MapAttendees)
+                    state = Transition(state, OutlookAttendees, ServerAttendees, true, item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"));
                 changes[Key(item)] = state;
             }
             pending.Store.Persist(changes);
@@ -882,8 +1056,6 @@ namespace CalDavSynchronizer.Implementation.Events
                 newTargetEvent.UID = sourceWrapper.Inner.GlobalAppointmentID;
 
             newTargetCalender.Events.Add(newTargetEvent);
-            ManagedEventAttachments.PreserveReferences(existingTargetEvent, newTargetEvent);
-
             await Map1To2(sourceWrapper.Inner, newTargetEvent, false, startIcalTimeZone, endIcalTimeZone, logger, context);
 
             for (int i = 0, newSequenceNumber = existingTargetCalender.Events.Count > 0 ? existingTargetCalender.Events.Max(e => e.Sequence) + 1 : 0;
@@ -893,7 +1065,14 @@ namespace CalDavSynchronizer.Implementation.Events
                 newTargetCalender.Events[i].Sequence = newSequenceNumber;
             }
 
-            _fieldProtection.PrepareOutbound(newTargetCalender, existingTargetCalender);
+            foreach (var component in newTargetCalender.Events)
+            {
+                var previous = existingTargetCalender.Events.FirstOrDefault(e =>
+                    e.RecurrenceID == null ? component.RecurrenceID == null :
+                    component.RecurrenceID != null && e.RecurrenceID.Value == component.RecurrenceID.Value);
+                ManagedEventAttachments.PreserveReferences(previous, component);
+            }
+            _fieldProtection.PrepareOutbound(newTargetCalender, existingTargetCalender, _configuration);
             if (_configuration.MapAttachments)
                 ManagedEventAttachments.Collect(sourceWrapper.Inner, newTargetCalender, _configuration, logger, _attachmentLinks);
             if (_configuration.LogMappingPerformance)
@@ -2411,7 +2590,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
             var mapped = Map2To1(sourceMasterEvent, sourceExceptionEvents, target, false, logger, context);
             if (_configuration.MapAttachments)
-                await ManagedEventAttachments.Import(sourceMasterEvent, mapped.Inner, _configuration, _managedAttachmentAccess, logger, _attachmentLinks);
+                await ManagedEventAttachments.Import(sourceMasterEvent, mapped, _configuration, _managedAttachmentAccess, logger, _attachmentLinks);
             _fieldProtection.PrepareIncoming(sourceCalendar, mapped);
             return mapped;
         }
