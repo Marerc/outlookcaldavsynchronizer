@@ -106,6 +106,37 @@ namespace CalDavSynchronizer.DataAccess.HttpClientBasedClient
             }
         }
 
+        public async Task<byte[]> GetManagedAttachment(Uri url, long maxBytes)
+        {
+            if (maxBytes <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxBytes));
+            if (_httpClient == null)
+                _httpClient = await _httpClientFactory();
+            using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+            {
+                request.Headers.UserAgent.Add(_productInfo);
+                using (var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead))
+                {
+                    await EnsureSuccessStatusCode(response);
+                    if (response.Content.Headers.ContentLength > maxBytes)
+                        throw new InvalidOperationException("Managed attachment exceeds the configured size limit.");
+                    using (var stream = await response.Content.ReadAsStreamAsync())
+                    using (var buffer = new MemoryStream())
+                    {
+                        var chunk = new byte[8192];
+                        int count;
+                        while ((count = await stream.ReadAsync(chunk, 0, chunk.Length)) > 0)
+                        {
+                            if (buffer.Length + count > maxBytes)
+                                throw new InvalidOperationException("Managed attachment exceeds the configured size limit.");
+                            buffer.Write(chunk, 0, count);
+                        }
+                        return buffer.ToArray();
+                    }
+                }
+            }
+        }
+
         public async Task<string> PostManagedAttachment(Uri url, string etag, string fileName, string mimeType, byte[] data)
         {
             if (_httpClient == null)

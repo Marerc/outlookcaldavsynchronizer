@@ -55,6 +55,7 @@ namespace CalDavSynchronizer.Implementation.Events
             public string Name;
             public string Mime;
             public byte[] Bytes;
+            public string Hash;
         }
 
         public static bool FitsLimits(long size, long total, int count, EventMappingConfiguration config)
@@ -73,11 +74,11 @@ namespace CalDavSynchronizer.Implementation.Events
         {
             if (existing == null)
                 return;
-            foreach (var property in existing.Properties.Where(p => string.Equals(p.Name, "ATTACH", StringComparison.OrdinalIgnoreCase)).ToArray())
-                target.Properties.Add(property);
+            foreach (var attachment in existing.Attachments)
+                target.Attachments.Add(attachment);
         }
 
-        private static string ReadString(Attachment attachment, string tag)
+        private static string ReadString(Microsoft.Office.Interop.Outlook.Attachment attachment, string tag)
         {
             try
             {
@@ -105,7 +106,14 @@ namespace CalDavSynchronizer.Implementation.Events
                                 var attachment = wrapper.Inner;
                                 var mime = ReadString(attachment, "0x370E001F");
                                 var cid = ReadString(attachment, "0x3712001F");
-                                var embedded = IsEmbedded(cid, false, mime);
+                                var hidden = false;
+                                try
+                                {
+                                    using (var accessor = GenericComObjectWrapper.Create(attachment.PropertyAccessor))
+                                        hidden = Convert.ToBoolean(accessor.Inner.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"));
+                                }
+                                catch (COMException) { }
+                                var embedded = IsEmbedded(cid, hidden, mime);
                                 if (embedded ? !config.MapEmbeddedImages : !config.MapRegularAttachments)
                                     continue;
                                 if (!FitsLimits(attachment.Size, total, files.Count, config))
@@ -125,7 +133,7 @@ namespace CalDavSynchronizer.Implementation.Events
                                 if (!FitsLimits(size, total, files.Count, config))
                                     continue;
                                 var bytes = System.IO.File.ReadAllBytes(path);
-                                files.Add(new Payload { Name = name, Mime = mime, Bytes = bytes });
+                                files.Add(new Payload { Name = name, Mime = mime, Bytes = bytes, Hash = HashBytes(bytes) });
                                 total += bytes.LongLength;
                             }
                         }
@@ -147,6 +155,40 @@ namespace CalDavSynchronizer.Implementation.Events
             }
         }
 
+        public static string HashBytes(byte[] bytes)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
+        }
+
+        private static string AttachmentName(IAttachment attachment)
+        {
+            var name = attachment.Parameters.ContainsKey("FILENAME") ? attachment.Parameters.Get("FILENAME") : null;
+            if (string.IsNullOrWhiteSpace(name) && attachment.Uri != null)
+                name = System.IO.Path.GetFileName(attachment.Uri.AbsolutePath);
+            name = System.IO.Path.GetFileName(name ?? "attachment.bin");
+            return string.IsNullOrWhiteSpace(name) ? "attachment.bin" : name;
+        }
+
+        private static bool IsManaged(IAttachment attachment)
+        {
+            return attachment.Uri != null && attachment.Uri.IsAbsoluteUri && attachment.Parameters.ContainsKey("MANAGED-ID");
+        }
+
+        private static void Warn(IEntitySynchronizationLogger logger, string message, System.Exception ex = null)
+        {
+            if (ex == null)
+            {
+                Log.Warn(message);
+                if (logger != null) logger.LogWarning(message);
+            }
+            else
+            {
+                Log.Warn(message, ex);
+                if (logger != null) logger.LogWarning(message, ex);
+            }
+        }
+
         public static async Task<GenSync.EntityVersion<WebResourceName, string>> Upload(ICalDavDataAccess access, IICalendar calendar, GenSync.EntityVersion<WebResourceName, string> result, IEntitySynchronizationLogger logger)
         {
             List<Payload> files;
@@ -156,34 +198,140 @@ namespace CalDavSynchronizer.Implementation.Events
             var transport = access as CalDavDataAccess;
             if (transport == null)
             {
-                if (files.Count > 0) Log.Warn("Managed attachment transport unavailable.");
+                if (files.Count > 0) Warn(logger, "Managed attachment transport unavailable.");
                 return result;
             }
-            // Conservative duplicate prevention: do not re-upload into an event already containing attachments.
-            // Full managed-ID reconciliation is a separate operation; never delete unknown remote files.
-            if (calendar.Events.Any(e => e.Properties.Any(p => string.Equals(p.Name, "ATTACH", StringComparison.OrdinalIgnoreCase))))
+            if (files.Count == 0)
+                return result;
+
+            var existingHashes = new HashSet<string>(StringComparer.Ordinal);
+            var unresolvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var attachment in calendar.Events.Where(e => e.RecurrenceID == null).SelectMany(e => e.Attachments))
             {
-                if (files.Count > 0) Log.Warn("Existing remote attachments retained; upload reconciliation not available.");
-                return result;
+                var name = AttachmentName(attachment);
+                try
+                {
+                    if (!IsManaged(attachment))
+                    {
+                        unresolvedNames.Add(name);
+                        continue;
+                    }
+                    var data = await transport.DownloadManagedAttachment(attachment.Uri, 64L * 1024 * 1024);
+                    existingHashes.Add(HashBytes(data));
+                }
+                catch (System.Exception ex)
+                {
+                    unresolvedNames.Add(name);
+                    Warn(logger, "Could not verify an existing attachment; retaining it without replacement.", ex);
+                }
             }
+
             foreach (var file in files)
             {
+                if (existingHashes.Contains(file.Hash) || unresolvedNames.Contains(file.Name))
+                    continue;
                 try
                 {
                     var etag = await transport.AddManagedAttachment(result.Id, result.Version, file.Name, file.Mime, file.Bytes);
                     result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, etag);
+                    existingHashes.Add(file.Hash);
                 }
                 catch (System.Exception ex)
                 {
-                    Log.Warn("Managed attachment upload failed; event retained.", ex);
-                    if (logger != null) logger.LogWarning("Managed attachment upload failed; event retained.", ex);
-                    // An ambiguous HTTP failure may have committed server-side; avoid additional writes with a stale ETag.
+                    Warn(logger, "Managed attachment upload failed; event retained.", ex);
+                    // An ambiguous failure may have committed server-side. Refresh the event
+                    // version before returning, and never repeat a blind POST.
+                    try
+                    {
+                        var version = await transport.RefreshManagedAttachmentVersion(result.Id);
+                        result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, version);
+                    }
+                    catch (System.Exception refreshError)
+                    {
+                        Warn(logger, "Could not refresh event version after attachment failure.", refreshError);
+                    }
                     break;
                 }
             }
             return result;
         }
+
+        public static async Task Import(IEvent source, AppointmentItem target, EventMappingConfiguration config, CalDavDataAccess transport, IEntitySynchronizationLogger logger)
+        {
+            if (!config.MapAttachments || !config.MapRegularAttachments || transport == null || source.Attachments.Count == 0)
+                return;
+
+            // Hash the existing files using the same extraction path as outbound mapping.
+            var scratch = new iCalendar();
+            Collect(target, scratch, config, logger);
+            List<Payload> local;
+            if (!Pending.TryGetValue(scratch, out local))
+                local = new List<Payload>();
+            Pending.Remove(scratch);
+            var localHashes = new HashSet<string>(local.Select(p => p.Hash), StringComparer.Ordinal);
+            var localNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var collection = GenericComObjectWrapper.Create(target.Attachments))
+            {
+                for (int i = 1; i <= collection.Inner.Count; i++)
+                    using (var attachment = GenericComObjectWrapper.Create(collection.Inner[i]))
+                        localNames.Add(attachment.Inner.FileName);
+            }
+            long total = 0;
+            int count = 0;
+            foreach (var remote in source.Attachments)
+            {
+                if (!IsManaged(remote))
+                    continue;
+                string directory = null;
+                try
+                {
+                    var maxSingle = config.MaxAttachmentKiB > 0 ? (long)config.MaxAttachmentKiB * 1024 : 64L * 1024 * 1024;
+                    var remaining = config.MaxTotalAttachmentKiB > 0 ? (long)config.MaxTotalAttachmentKiB * 1024 - total : maxSingle;
+                    if (remaining <= 0 || (config.MaxAttachmentCount > 0 && count >= config.MaxAttachmentCount))
+                        break;
+                    var bytes = await transport.DownloadManagedAttachment(remote.Uri, Math.Min(maxSingle, remaining));
+                    var hash = HashBytes(bytes);
+                    if (localHashes.Contains(hash))
+                        continue;
+                    var name = AttachmentName(remote);
+                    // Never overwrite an existing Outlook file merely because names match.
+                    if (localNames.Contains(name))
+                    {
+                        Warn(logger, "Existing Outlook attachment retained; same-name attachment requires reconciliation.");
+                        continue;
+                    }
+                    if (!FitsLimits(bytes.LongLength, total, count, config))
+                        continue;
+                    directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+                    System.IO.Directory.CreateDirectory(directory);
+                    var invalid = System.IO.Path.GetInvalidFileNameChars();
+                    name = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).TrimEnd('.', ' ');
+                    if (string.IsNullOrWhiteSpace(name) || name == "." || name == "..")
+                        name = "attachment.bin";
+                    var path = System.IO.Path.Combine(directory, name);
+                    System.IO.File.WriteAllBytes(path, bytes);
+                    using (var attachments = GenericComObjectWrapper.Create(target.Attachments))
+                    using (var added = GenericComObjectWrapper.Create(attachments.Inner.Add(path, OlAttachmentType.olByValue, Type.Missing, name)))
+                    {
+                    }
+                    localHashes.Add(hash);
+                    localNames.Add(name);
+                    total += bytes.LongLength;
+                    count++;
+                }
+                catch (System.Exception ex)
+                {
+                    Warn(logger, "Managed attachment download/import failed; Outlook event retained.", ex);
+                }
+                finally
+                {
+                    if (directory != null)
+                        try { System.IO.Directory.Delete(directory, true); } catch (System.Exception) { }
+                }
+            }
+        }
     }
+
 
     public class EventEntityMapper : IEntityMapper<IAppointmentItemWrapper, IICalendar, IEventSynchronizationContext>
     {
@@ -213,6 +361,7 @@ namespace CalDavSynchronizer.Implementation.Events
         private readonly IOutlookTimeZones _outlookTimeZones;
         private readonly DocumentConverter _documentConverter;
         private readonly ICalendarResourceResolver _calendarResourceResolver;
+        private readonly CalDavDataAccess _managedAttachmentAccess;
 
         public EventEntityMapper(
             string outlookEmailAddress,
@@ -223,9 +372,10 @@ namespace CalDavSynchronizer.Implementation.Events
             EventMappingConfiguration configuration,
             ITimeZone configuredEventTimeZoneOrNull,
             IOutlookTimeZones outlookTimeZones,
-            ICalendarResourceResolver calendarResourceResolver, bool allowOutboundLimits = false)
+            ICalendarResourceResolver calendarResourceResolver, bool allowOutboundLimits = false, CalDavDataAccess managedAttachmentAccess = null)
         {
             _calendarResourceResolver = calendarResourceResolver ?? throw new ArgumentNullException(nameof(calendarResourceResolver));
+            _managedAttachmentAccess = managedAttachmentAccess;
             _outlookEmailAddress = outlookEmailAddress;
             _configuration = configuration;
             _allowOutboundLimits = allowOutboundLimits;
@@ -1804,7 +1954,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
         private const int s_mailtoSchemaLength = 7; // length of "mailto:"
 
-        public Task<IAppointmentItemWrapper> Map2To1(IICalendar sourceCalendar, IAppointmentItemWrapper target, IEntitySynchronizationLogger logger, IEventSynchronizationContext context)
+        public async Task<IAppointmentItemWrapper> Map2To1(IICalendar sourceCalendar, IAppointmentItemWrapper target, IEntitySynchronizationLogger logger, IEventSynchronizationContext context)
         {
             IEvent sourceMasterEvent = null;
             IReadOnlyCollection<IEvent> sourceExceptionEvents;
@@ -1838,7 +1988,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 s_logger.Warn("Detected CalDav Event which contains only exceptions. Reconstructing master event.");
                 logger.LogWarning("Detected CalDav Event which contains only exceptions. Reconstructing master event.");
                 AddMasterEvent(sourceCalendar);
-                return Map2To1(sourceCalendar, target, logger, context);
+                return await Map2To1(sourceCalendar, target, logger, context);
             }
 
             // Map UID to GlobalAppointmentID for new meetings to avoid double events from Mail invites
@@ -1864,7 +2014,10 @@ namespace CalDavSynchronizer.Implementation.Events
                 }
             }
 
-            return Task.FromResult(Map2To1(sourceMasterEvent, sourceExceptionEvents, target, false, logger, context));
+            var mapped = Map2To1(sourceMasterEvent, sourceExceptionEvents, target, false, logger, context);
+            if (_configuration.MapAttachments)
+                await ManagedEventAttachments.Import(sourceMasterEvent, mapped.Inner, _configuration, _managedAttachmentAccess, logger);
+            return mapped;
         }
 
         private void AddMasterEvent(IICalendar calendar)

@@ -76,6 +76,22 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
         }
 
         [Test]
+        public void AttachmentHashDetectsContentChanges()
+        {
+            Assert.That(ManagedEventAttachments.HashBytes(new byte[] {1, 2}), Is.EqualTo(ManagedEventAttachments.HashBytes(new byte[] {1, 2})));
+            Assert.That(ManagedEventAttachments.HashBytes(new byte[] {1, 2}), Is.Not.EqualTo(ManagedEventAttachments.HashBytes(new byte[] {1, 3})));
+        }
+
+        [TestCase("https://cal.example.com/attachments/1", true)]
+        [TestCase("https://evil.example.com/attachments/1", false)]
+        [TestCase("http://cal.example.com/attachments/1", false)]
+        [TestCase("https://cal.example.com:444/attachments/1", false)]
+        public void AttachmentDownloadIsRestrictedToAuthenticatedOrigin(string attachmentUrl, bool expected)
+        {
+            Assert.That(CalDavDataAccess.IsAllowedManagedAttachmentUri(new Uri("https://cal.example.com/calendar/"), new Uri(attachmentUrl)), Is.EqualTo(expected));
+        }
+
+        [Test]
         public void AttachmentLimitsRespectByteAndCountBoundaries()
         {
             var config = new EventMappingConfiguration { MaxAttachmentKiB = 1, MaxTotalAttachmentKiB = 2, MaxAttachmentCount = 2 };

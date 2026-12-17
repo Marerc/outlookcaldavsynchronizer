@@ -53,6 +53,32 @@ namespace CalDavSynchronizer.DataAccess
             return result ?? await GetEtag(eventUri);
         }
 
+        public Task<string> RefreshManagedAttachmentVersion(WebResourceName id)
+        {
+            return GetEtag(new Uri(_serverUrl, id.OriginalAbsolutePath));
+        }
+
+        public static bool IsAllowedManagedAttachmentUri(Uri calendarUri, Uri attachmentUri)
+        {
+            if (calendarUri == null || attachmentUri == null || !calendarUri.IsAbsoluteUri || !attachmentUri.IsAbsoluteUri ||
+                !string.IsNullOrEmpty(attachmentUri.UserInfo) || !string.IsNullOrEmpty(attachmentUri.Fragment))
+                return false;
+            return attachmentUri.Scheme == Uri.UriSchemeHttps &&
+                calendarUri.Scheme == Uri.UriSchemeHttps &&
+                string.Equals(calendarUri.Host, attachmentUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                calendarUri.Port == attachmentUri.Port;
+        }
+
+        public async Task<byte[]> DownloadManagedAttachment(Uri attachmentUri, long maxBytes)
+        {
+            if (!IsAllowedManagedAttachmentUri(_serverUrl, attachmentUri))
+                throw new InvalidOperationException("Managed attachment URL is outside the authenticated HTTPS calendar origin.");
+            var client = _webDavClient as CalDavSynchronizer.DataAccess.HttpClientBasedClient.WebDavClient;
+            if (client == null)
+                throw new NotSupportedException("Managed attachment download is not supported by this transport.");
+            return await client.GetManagedAttachment(attachmentUri, maxBytes);
+        }
+
         public Task<bool> IsCalendarAccessSupported()
         {
             return HasOption("calendar-access");
