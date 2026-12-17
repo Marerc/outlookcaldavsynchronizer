@@ -268,8 +268,8 @@ namespace CalDavSynchronizer.Implementation.Events
                     target.Description = CalendarDataPreprocessor.EncodeString(plainBody);
                 else
                 {
-                    logger.LogWarning("Oversized plain text body omitted by outbound size policy.");
-                    target.Description = "[Outlook description omitted by size policy]";
+                    logger.LogWarning("Oversized plain text body truncated by size policy.");
+                    target.Description = CalendarDataPreprocessor.EncodeString(TruncateUtf8(plainBody, (long)_configuration.MaxBodyKiB * 1024));
                     target.Properties.Add(new CalendarProperty("X-CDS-OMITTED-BODY", "TRUE"));
                 }
 
@@ -337,6 +337,24 @@ namespace CalDavSynchronizer.Implementation.Events
                     CommonEntityMapper.MapCustomProperties1To2(userPropertiesWrapper, target.Properties, _configuration.MapCustomProperties, _configuration.UserDefinedCustomPropertyMappings, logger, s_logger);
                 }
             }
+        }
+
+        public static string TruncateUtf8(string value, long maxBytes)
+        {
+            if (value == null || maxBytes <= 0)
+                return string.Empty;
+            int low = 0, high = value.Length;
+            while (low < high)
+            {
+                int mid = low + (high - low + 1) / 2;
+                if (System.Text.Encoding.UTF8.GetByteCount(value.Substring(0, mid)) <= maxBytes)
+                    low = mid;
+                else
+                    high = mid - 1;
+            }
+            if (low > 0 && low < value.Length && char.IsHighSurrogate(value[low - 1]))
+                low--;
+            return value.Substring(0, low);
         }
 
         public static bool ExceedsKiB(string value, int limit)

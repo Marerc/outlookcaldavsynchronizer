@@ -55,6 +55,16 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
             Assert.That(EventEntityMapper.ProtectBodyByCondition(false, oversized, "", 0), Is.False);
         }
 
+        [TestCase("abc", 2, "ab")]
+        [TestCase("中文", 4, "中")]
+        [TestCase("a😀b", 4, "a")]
+        [TestCase("a😀b", 5, "a😀")]
+        [TestCase("abc", 10, "abc")]
+        public void TruncatesUtf8WithoutSplittingCharacters(string input, int maxBytes, string expected)
+        {
+            Assert.That(EventEntityMapper.TruncateUtf8(input, maxBytes), Is.EqualTo(expected));
+        }
+
         [Test]
         public void Utf8SizeLimitUsesBytes()
         {

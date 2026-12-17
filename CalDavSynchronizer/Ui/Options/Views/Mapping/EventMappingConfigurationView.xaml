@@ -27,7 +27,7 @@
                     Grid.Column="1" />
           </Grid>
                 <CheckBox IsChecked="{Binding MapBody}" ToolTip="{g:Localize Map plaintext Body of Outlook appointment to description attribute.}"><g:Localize>Map Body</g:Localize></CheckBox>
-        <DockPanel Margin="20,3,0,3" IsEnabled="{Binding MapBody}"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxBodyKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum plain text body (KiB; omit if exceeded)" /></DockPanel>
+        <DockPanel Margin="20,3,0,3" IsEnabled="{Binding MapBody}"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxBodyKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum plain text body (KiB; truncate if exceeded)" /></DockPanel>
                 <CheckBox IsEnabled="{Binding MapBody}" IsChecked="{Binding MapRtfBodyToXAltDesc}" ToolTip="{g:Localize Convert formatted RTF Body of Outlook appointment to Html and export it as X-ALT-DESC property.\&#x0a;The RTF to Html conversion is experimental inline images and some formatting properties can not be converted!\&#x0a;Be aware that some servers like Google Calendar drop this attribute!}"><g:Localize>Export Html description X-ALT-DESC converted from RTF Body</g:Localize></CheckBox>
         <DockPanel Margin="20,3,0,3" IsEnabled="{Binding MapRtfBodyToXAltDesc}"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxHtmlKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum HTML/RTF size (KiB; omit if exceeded)" /></DockPanel>
                 <CheckBox IsEnabled="{Binding MapBody}" IsChecked="{Binding MapXAltDescToRtfBody}" ToolTip="{g:Localize Convert X-ALT-DESC description Html property to RTF and set Outlook appointment RTF Body.\&#x0a;The html to RTF conversion is experimental not all Html formatting options can be converted!\&#x0a;This overwrites also the plaintext Body!}"><g:Localize>Set RTF Body from X-ALT-DESC Html description</g:Localize></CheckBox>
@@ -81,7 +81,7 @@
 
 
 
-        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxEventKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum serialized calendar size (KiB; reject if exceeded)" /></DockPanel>
+        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxEventKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Target serialized calendar size (KiB; reduce optional content)" /></DockPanel>
 
         <CheckBox IsChecked="{Binding LogMappingPerformance}">Log mapping performance (no event content)</CheckBox>
       </StackPanel>

@@ -280,8 +280,80 @@ namespace CalDavSynchronizer.Implementation
                 if (_logPerformance)
                     s_logger.InfoFormat("Calendar serialization: {0} bytes, {1} ms", bytes, timer.ElapsedMilliseconds);
                 if (_maxEventKiB > 0 && bytes > (long)_maxEventKiB * 1024)
-                    throw new InvalidOperationException("Serialized calendar exceeds configured outbound event size limit; no data uploaded.");
+                    {
+                    payload = ReduceEventPayload(calendar, _calendarSerializer, (long)_maxEventKiB * 1024);
+                    s_logger.WarnFormat("Reduced oversized calendar from {0} to {1} UTF-8 bytes.", bytes, System.Text.Encoding.UTF8.GetByteCount(payload));
+                }
             }
+            return payload;
+        }
+
+        // Keep the essential VEVENT structure, including recurrence exceptions and time zones.
+        public static string ReduceEventPayload(IICalendar calendar, IStringSerializer serializer, long maxBytes)
+        {
+            Func<string> serialize = () => serializer.SerializeToString(calendar);
+            Func<string, long> size = value => System.Text.Encoding.UTF8.GetByteCount(value);
+            var payload = serialize();
+            if (maxBytes <= 0 || size(payload) <= maxBytes)
+                return payload;
+
+            foreach (var item in calendar.Events)
+            {
+                if (item.Properties.ContainsKey("X-ALT-DESC"))
+                {
+                    item.Properties.Remove("X-ALT-DESC");
+                    if (!item.Properties.ContainsKey("X-CDS-OMITTED-RICH-BODY"))
+                        item.Properties.Add(new CalendarProperty("X-CDS-OMITTED-RICH-BODY", "TRUE"));
+                }
+            }
+            payload = serialize();
+            if (size(payload) <= maxBytes)
+                return payload;
+
+            // Preserve as much of the text as the actual escaped/folded serialization permits.
+            var descriptions = calendar.Events.Select(e => e.Description ?? string.Empty).ToArray();
+            for (var i = 0; i < calendar.Events.Count; i++)
+            {
+                if (descriptions[i].Length == 0)
+                    continue;
+                var item = calendar.Events[i];
+                if (!item.Properties.ContainsKey("X-CDS-OMITTED-BODY"))
+                    item.Properties.Add(new CalendarProperty("X-CDS-OMITTED-BODY", "TRUE"));
+                item.Description = string.Empty;
+            }
+            payload = serialize();
+            if (size(payload) <= maxBytes)
+            {
+                // Distribute available space proportionally, avoiding surrogate splitting.
+                int low = 0, high = 1000;
+                while (low < high)
+                {
+                    int mid = (low + high + 1) / 2;
+                    for (var i = 0; i < descriptions.Length; i++)
+                    {
+                        int length = (int)((long)descriptions[i].Length * mid / 1000);
+                        if (length > 0 && length < descriptions[i].Length && char.IsHighSurrogate(descriptions[i][length - 1]))
+                            length--;
+                        calendar.Events[i].Description = descriptions[i].Substring(0, length);
+                    }
+                    if (size(serialize()) <= maxBytes)
+                        low = mid;
+                    else
+                        high = mid - 1;
+                }
+                for (var i = 0; i < descriptions.Length; i++)
+                {
+                    int length = (int)((long)descriptions[i].Length * low / 1000);
+                    if (length > 0 && length < descriptions[i].Length && char.IsHighSurrogate(descriptions[i][length - 1]))
+                        length--;
+                    calendar.Events[i].Description = descriptions[i].Substring(0, length);
+                }
+                return serialize();
+            }
+
+            // Never remove scheduling metadata automatically: it can trigger invitations
+            // or violate server permissions. Upload the smallest safe representation.
+            // The configured size is a soft target if essential data alone exceeds it.
             return payload;
         }
 
