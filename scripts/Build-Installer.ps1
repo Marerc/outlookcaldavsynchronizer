@@ -48,10 +48,36 @@ foreach ($name in @('CalDavSynchronizer.dll','CalDavSynchronizer.dll.manifest','
     if ($match.Count -ne 1) { throw "Expected exactly one $name in MSI, got $($match.Count)" }
     if ((Get-FileHash $match[0].FullName).Hash -ne (Get-FileHash (Join-Path $bin $name)).Hash) { throw "MSI payload differs from Release output: $name" }
 }
+$installedDll = @(Get-ChildItem $extract -Recurse -File -Filter 'CalDavSynchronizer.dll')[0].FullName
+$assemblyVersion = [Reflection.AssemblyName]::GetAssemblyName($installedDll).Version.ToString()
+if ($assemblyVersion -ne '4.7.3.0') { throw "Unexpected MSI assembly version: $assemblyVersion" }
+$fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedDll).FileVersion
+if ($fileVersion -ne '4.7.3.0') { throw "Unexpected MSI DLL file version: $fileVersion" }
+# Smoke check that the packaged DLL contains the current WPF mapping labels, not the legacy view.
+$bytes = [IO.File]::ReadAllBytes($installedDll)
+$utf8 = [Text.Encoding]::UTF8.GetString($bytes)
+$utf16 = [Text.Encoding]::Unicode.GetString($bytes)
+foreach ($label in @('Attachment mapping','Calendar size and diagnostics','Maximum plain text body (KiB; truncate if exceeded)')) {
+    if (!$utf8.Contains($label) -and !$utf16.Contains($label)) { throw "Packaged DLL missing mapping UI label: $label" }
+}
+if ($utf8.Contains('Outbound event performance and size limits') -or $utf16.Contains('Outbound event performance and size limits')) { throw 'Packaged DLL still contains the legacy mapping UI label' }
+$commit = (& git rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'Cannot identify source revision' }
+$buildInfo = @(
+    "ProductVersion=4.7.3"
+    "AssemblyVersion=$assemblyVersion"
+    "ProductCode={718C575D-FB92-4292-8E68-29A76DB8D87D}"
+    "Commit=$commit"
+    "RunId=$env:GITHUB_RUN_ID"
+    "CalDavSynchronizer.dll.SHA256=$((Get-FileHash -LiteralPath $installedDll -Algorithm SHA256).Hash)"
+)
+$buildInfo | Write-Host
+Write-Host 'MSI packaged mapping UI labels verified.'
 $out = Join-Path $root 'installer-output'
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item (Join-Path $release '*') $out -Recurse -Force
 Copy-Item (Join-Path $env:RUNNER_TEMP 'development-publisher.cer') $out
 Copy-Item (Join-Path $root 'scripts\Install-Custom.ps1') $out
 Copy-Item (Join-Path $root 'INSTALL-CUSTOM.md') $out
+$buildInfo | Set-Content (Join-Path $out 'BUILD-INFO.txt')
 Get-ChildItem $out -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content (Join-Path $out 'SHA256SUMS.txt')

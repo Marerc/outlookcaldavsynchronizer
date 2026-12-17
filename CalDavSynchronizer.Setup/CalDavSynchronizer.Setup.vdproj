@@ -6577,7 +6577,7 @@
         {
         "Name" = "8:Microsoft Visual Studio"
         "ProductName" = "8:CalDavSynchronizer"
-        "ProductCode" = "8:{7F583621-1E8B-4D18-A156-8CB5E5861744}"
+        "ProductCode" = "8:{718C575D-FB92-4292-8E68-29A76DB8D87D}"
         "PackageCode" = "8:{6F32B7D5-E4AD-4C45-B774-39709415D28F}"
         "UpgradeCode" = "8:{691063F4-DD9A-4264-948D-3FBD2565572C}"
         "AspNetVersion" = "8:4.0.30319.0"
@@ -6585,7 +6585,7 @@
         "RemovePreviousVersions" = "11:TRUE"
         "DetectNewerInstalledVersion" = "11:TRUE"
         "InstallAllUsers" = "11:FALSE"
-        "ProductVersion" = "8:4.7.2"
+        "ProductVersion" = "8:4.7.3"
         "Manufacturer" = "8:Gerhard Zehetbauer"
         "ARPHELPTELEPHONE" = "8:"
         "ARPHELPLINK" = "8:"

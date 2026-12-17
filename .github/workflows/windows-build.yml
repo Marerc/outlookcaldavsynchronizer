@@ -55,7 +55,7 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: CalDavSynchronizer-custom-4.7.2-installer
+          name: CalDavSynchronizer-custom-4.7.3-installer
           path: installer-output/
           if-no-files-found: error
       - name: Upload installer build log

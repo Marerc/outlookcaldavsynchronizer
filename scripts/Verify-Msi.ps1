@@ -10,5 +10,7 @@ function Get-MsiProperty([string]$name) {
     if ($row) { $row.GetType().InvokeMember('StringData','GetProperty',$null,$row,@(1)) }
 }
 if ((Get-MsiProperty 'UpgradeCode') -ne '{691063F4-DD9A-4264-948D-3FBD2565572C}') { throw 'Incorrect upgrade identity' }
-if ((Get-MsiProperty 'ProductVersion') -ne '4.7.2') { throw 'Incorrect product version' }
+if ((Get-MsiProperty 'ProductVersion') -ne '4.7.3') { throw 'Incorrect product version' }
+if ((Get-MsiProperty 'ProductCode') -ne '{718C575D-FB92-4292-8E68-29A76DB8D87D}') { throw 'Incorrect product code' }
+Write-Host "MSI product version: $(Get-MsiProperty 'ProductVersion'); product code: $(Get-MsiProperty 'ProductCode')"
 Write-Host 'MSI upgrade identity and version verified.'
