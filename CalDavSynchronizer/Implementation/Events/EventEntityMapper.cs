@@ -270,6 +270,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 {
                     logger.LogWarning("Oversized plain text body omitted by outbound size policy.");
                     target.Description = "[Outlook description omitted by size policy]";
+                    target.Properties.Add(new CalendarProperty("X-CDS-OMITTED-BODY", "TRUE"));
                 }
 
                 if (_configuration.MapRtfBodyToXAltDesc && !string.IsNullOrEmpty(plainBody) && (!_allowOutboundLimits || !ExceedsKiB(plainBody, _configuration.MaxBodyKiB)))
@@ -300,10 +301,16 @@ namespace CalDavSynchronizer.Implementation.Events
                 }
             }
 
+            if (_configuration.MapBody && _configuration.MapRtfBodyToXAltDesc && _configuration.MaxHtmlKiB > 0 && !target.Properties.ContainsKey("X-ALT-DESC"))
+                target.Properties.Add(new CalendarProperty("X-CDS-OMITTED-RICH-BODY", "TRUE"));
+
             target.Priority = CommonEntityMapper.MapPriority1To2(source.Importance);
 
 
-            if (_configuration.MapAttendees && !ShouldSkipAttendees(source, logger))
+            var skipAttendees = _configuration.MapAttendees && ShouldSkipAttendees(source, logger);
+            if (skipAttendees)
+                target.Properties.Add(new CalendarProperty("X-CDS-OMITTED-ATTENDEES", "TRUE"));
+            if (_configuration.MapAttendees && !skipAttendees)
             {
                 var organizerSet = await MapAttendees1To2(source, target, logger);
                 if (!organizerSet)
@@ -1873,11 +1880,15 @@ namespace CalDavSynchronizer.Implementation.Events
 
             targetWrapper.Inner.Location = source.Location;
 
-            MapBody2To1(source, targetWrapper.Inner, logger);
+            if (!ShouldProtectBody(source, targetWrapper.Inner))
+                MapBody2To1(source, targetWrapper.Inner, logger);
+            else
+                logger.LogWarning("Preserving Outlook body excluded by conditional mapping.");
 
             targetWrapper.Inner.Importance = CommonEntityMapper.MapPriority2To1(source.Priority);
 
-            if (_configuration.MapAttendees)
+            var mapIncomingAttendees = _configuration.MapAttendees && !source.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES") && !ShouldSkipAttendees(targetWrapper.Inner, logger) && !ReachesRecipientLimit(source.Attendees.Count, _configuration.MaxRecipientCount);
+            if (mapIncomingAttendees)
                 MapAttendeesAndOrganizer2To1(source, targetWrapper.Inner, logger);
 
 
@@ -1903,7 +1914,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 }
             }
 
-            if (_configuration.MapAttendees && source.Organizer != null)
+            if (mapIncomingAttendees && source.Organizer != null)
             {
                 var ownSourceAttendee = source.Attendees.FirstOrDefault((a) =>
                     {
@@ -2003,6 +2014,25 @@ namespace CalDavSynchronizer.Implementation.Events
             }
 
             target.Categories = string.Join(CultureInfo.CurrentCulture.TextInfo.ListSeparator, targetCategorySortOrderByCategory.OrderBy(e => e.Value).Select(e => e.Key));
+        }
+
+        public static bool ProtectBodyByCondition(bool omitted, string localBody, string remoteBody, int limit)
+        {
+            return omitted || ExceedsKiB(localBody, limit) || ExceedsKiB(remoteBody, limit);
+        }
+
+        private bool ShouldProtectBody(IEvent source, AppointmentItem target)
+        {
+            if (!_configuration.MapBody)
+                return false;
+            if (ProtectBodyByCondition(source.Properties.ContainsKey("X-CDS-OMITTED-BODY") || source.Properties.ContainsKey("X-CDS-OMITTED-RICH-BODY"), target.Body, source.Description, _configuration.MaxBodyKiB))
+                return true;
+            if (_configuration.MaxHtmlKiB <= 0)
+                return false;
+            var rtf = target.RTFBody as byte[];
+            if (rtf != null && rtf.LongLength > (long)_configuration.MaxHtmlKiB * 1024)
+                return true;
+            return source.Properties.ContainsKey("X-ALT-DESC") && ExceedsKiB(Convert.ToString(source.Properties["X-ALT-DESC"].Value), _configuration.MaxHtmlKiB);
         }
 
         private void MapBody2To1(IEvent source, AppointmentItem target, IEntitySynchronizationLogger logger)

@@ -38,6 +38,23 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
             Assert.That(EventEntityMapper.MatchesSkipCategory(categories, configured), Is.EqualTo(expected));
         }
 
+        [TestCase(true, "small", "", 0, true)]
+        [TestCase(false, "small", "", 1, false)]
+        [TestCase(false, "", "small", 1, false)]
+        public void BodyProtectionHonorsOmissionMarker(bool omitted, string local, string remote, int limit, bool expected)
+        {
+            Assert.That(EventEntityMapper.ProtectBodyByCondition(omitted, local, remote, limit), Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void BodyProtectionChecksBothSides()
+        {
+            var oversized = new string('x', 1025);
+            Assert.That(EventEntityMapper.ProtectBodyByCondition(false, oversized, "", 1), Is.True);
+            Assert.That(EventEntityMapper.ProtectBodyByCondition(false, "", oversized, 1), Is.True);
+            Assert.That(EventEntityMapper.ProtectBodyByCondition(false, oversized, "", 0), Is.False);
+        }
+
         [Test]
         public void Utf8SizeLimitUsesBytes()
         {
