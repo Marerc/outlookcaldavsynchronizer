@@ -47,8 +47,14 @@ namespace CalDavSynchronizer.Implementation.Events
     // Transient binary sidecar; payload bytes are never stored in the calendar or logs.
     public static class ManagedEventAttachments
     {
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, List<Payload>> Pending =
-            new System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, List<Payload>>();
+        private sealed class Batch
+        {
+            public readonly List<Payload> Files = new List<Payload>();
+            public bool Complete = true;
+            public AttachmentLinkStore Links;
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, Batch> Pending =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, Batch>();
         private static readonly ILog Log = LogManager.GetLogger(typeof(ManagedEventAttachments));
         private sealed class Payload
         {
@@ -56,6 +62,94 @@ namespace CalDavSynchronizer.Implementation.Events
             public string Mime;
             public byte[] Bytes;
             public string Hash;
+            public int Index;
+            public bool Embedded;
+        }
+
+        public sealed class AttachmentLink
+        {
+            public string Id { get; set; }
+            public string Hash { get; set; }
+            public string Name { get; set; }
+        }
+
+        public sealed class AttachmentLinkStore
+        {
+            private readonly string _path;
+            private readonly object _gate = new object();
+            private readonly Dictionary<string, List<AttachmentLink>> _events = new Dictionary<string, List<AttachmentLink>>(StringComparer.Ordinal);
+
+            public AttachmentLinkStore(string path)
+            {
+                _path = path;
+                if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path))
+                    return;
+                foreach (var line in System.IO.File.ReadAllLines(path))
+                {
+                    var parts = line.Split('\t');
+                    if (parts.Length != 4)
+                        throw new System.IO.InvalidDataException("Invalid attachment link metadata.");
+                    List<AttachmentLink> links;
+                    if (!_events.TryGetValue(parts[0], out links))
+                        _events.Add(parts[0], links = new List<AttachmentLink>());
+                    links.Add(new AttachmentLink { Id = Decode(parts[1]), Hash = parts[2], Name = Decode(parts[3]) });
+                }
+            }
+
+            private static string Encode(string value) { return Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value ?? "")); }
+            private static string Decode(string value) { return System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(value)); }
+            private static string EventKey(string uid) { return HashBytes(System.Text.Encoding.UTF8.GetBytes(uid ?? "")); }
+            public List<AttachmentLink> Read(string uid)
+            {
+                lock (_gate)
+                {
+                    List<AttachmentLink> values;
+                    return _events.TryGetValue(EventKey(uid), out values)
+                        ? values.Select(x => new AttachmentLink { Id = x.Id, Hash = x.Hash, Name = x.Name }).ToList()
+                        : new List<AttachmentLink>();
+                }
+            }
+            public void Save(string uid, List<AttachmentLink> links)
+            {
+                lock (_gate)
+                {
+                    var key = EventKey(uid);
+                    if (links.Count == 0) _events.Remove(key);
+                    else _events[key] = links;
+                    if (string.IsNullOrEmpty(_path)) return;
+                    var temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path));
+                        System.IO.File.WriteAllLines(temp, _events.SelectMany(e => e.Value.Select(l => e.Key + "\t" + Encode(l.Id) + "\t" + l.Hash + "\t" + Encode(l.Name))));
+                        if (System.IO.File.Exists(_path)) System.IO.File.Replace(temp, _path, null);
+                        else System.IO.File.Move(temp, _path);
+                    }
+                    finally
+                    {
+                        if (System.IO.File.Exists(temp)) System.IO.File.Delete(temp);
+                    }
+                }
+            }
+        }
+
+        public static bool CanChangeLinkedAttachment(string baselineHash, string currentTargetHash, bool completeSource)
+        {
+            return completeSource && !string.IsNullOrEmpty(baselineHash) &&
+                string.Equals(baselineHash, currentTargetHash, StringComparison.Ordinal);
+        }
+
+        private sealed class RemoteFile
+        {
+            public string Id;
+            public string Name;
+            public string Hash;
+            public byte[] Bytes;
+        }
+
+        private static string ManagedId(IAttachment attachment)
+        {
+            return attachment.Parameters.ContainsKey("MANAGED-ID") ? attachment.Parameters.Get("MANAGED-ID") : null;
         }
 
         public static bool FitsLimits(long size, long total, int count, EventMappingConfiguration config)
@@ -88,9 +182,12 @@ namespace CalDavSynchronizer.Implementation.Events
             catch (COMException) { return null; }
         }
 
-        public static void Collect(AppointmentItem source, IICalendar calendar, EventMappingConfiguration config, IEntitySynchronizationLogger logger)
+        public static void Collect(AppointmentItem source, IICalendar calendar, EventMappingConfiguration config, IEntitySynchronizationLogger logger, AttachmentLinkStore links = null)
         {
-            var files = Pending.GetOrCreateValue(calendar);
+            var batch = Pending.GetOrCreateValue(calendar);
+            batch.Links = links;
+            var files = batch.Files;
+            batch.Complete = config.MapEmbeddedImages && config.MapRegularAttachments;
             long total = 0;
             try
             {
@@ -115,9 +212,13 @@ namespace CalDavSynchronizer.Implementation.Events
                                 catch (COMException) { }
                                 var embedded = IsEmbedded(cid, hidden, mime);
                                 if (embedded ? !config.MapEmbeddedImages : !config.MapRegularAttachments)
+                                {
+                                    batch.Complete = false;
                                     continue;
+                                }
                                 if (!FitsLimits(attachment.Size, total, files.Count, config))
                                 {
+                                    batch.Complete = false;
                                     logger.LogWarning("Attachment excluded by size/count condition.");
                                     continue;
                                 }
@@ -130,15 +231,20 @@ namespace CalDavSynchronizer.Implementation.Events
                                 var path = System.IO.Path.Combine(temporaryDirectory, "payload");
                                 attachment.SaveAsFile(path);
                                 var size = new System.IO.FileInfo(path).Length;
-                                if (!FitsLimits(size, total, files.Count, config))
+                                if (!FitsLimits(size, total, files.Count, config) || size > 64L * 1024 * 1024)
+                                {
+                                    batch.Complete = false;
+                                    logger.LogWarning("Attachment excluded by size/count or safety limit.");
                                     continue;
+                                }
                                 var bytes = System.IO.File.ReadAllBytes(path);
-                                files.Add(new Payload { Name = name, Mime = mime, Bytes = bytes, Hash = HashBytes(bytes) });
+                                files.Add(new Payload { Name = name, Mime = mime, Bytes = bytes, Hash = HashBytes(bytes), Index = index, Embedded = embedded });
                                 total += bytes.LongLength;
                             }
                         }
                         catch (System.Exception ex)
                         {
+                            batch.Complete = false;
                             logger.LogWarning("Could not extract Outlook attachment.", ex);
                         }
                         finally
@@ -151,6 +257,7 @@ namespace CalDavSynchronizer.Implementation.Events
             }
             catch (System.Exception ex)
             {
+                batch.Complete = false;
                 logger.LogWarning("Could not enumerate Outlook attachments.", ex);
             }
         }
@@ -191,22 +298,23 @@ namespace CalDavSynchronizer.Implementation.Events
 
         public static async Task<GenSync.EntityVersion<WebResourceName, string>> Upload(ICalDavDataAccess access, IICalendar calendar, GenSync.EntityVersion<WebResourceName, string> result, IEntitySynchronizationLogger logger)
         {
-            List<Payload> files;
-            if (result == null || !Pending.TryGetValue(calendar, out files))
+            Batch batch;
+            if (result == null || !Pending.TryGetValue(calendar, out batch))
                 return result;
             Pending.Remove(calendar);
             var transport = access as CalDavDataAccess;
             if (transport == null)
             {
-                if (files.Count > 0) Warn(logger, "Managed attachment transport unavailable.");
+                if (batch.Files.Count > 0) Warn(logger, "Managed attachment transport unavailable.");
                 return result;
             }
-            if (files.Count == 0)
-                return result;
-
-            var existingHashes = new HashSet<string>(StringComparer.Ordinal);
+            var master = calendar.Events.FirstOrDefault(e => e.RecurrenceID == null);
+            if (master == null) return result;
+            var links = batch.Links == null ? new List<AttachmentLink>() : batch.Links.Read(master.UID);
+            var remoteFiles = new List<RemoteFile>();
             var unresolvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var attachment in calendar.Events.Where(e => e.RecurrenceID == null).SelectMany(e => e.Attachments))
+            var remoteComplete = true;
+            foreach (var attachment in master.Attachments)
             {
                 var name = AttachmentName(attachment);
                 try
@@ -214,49 +322,112 @@ namespace CalDavSynchronizer.Implementation.Events
                     if (!IsManaged(attachment))
                     {
                         unresolvedNames.Add(name);
+                        remoteComplete = false;
                         continue;
                     }
                     var data = await transport.DownloadManagedAttachment(attachment.Uri, 64L * 1024 * 1024);
-                    existingHashes.Add(HashBytes(data));
+                    remoteFiles.Add(new RemoteFile { Id = ManagedId(attachment), Name = name, Hash = HashBytes(data) });
                 }
                 catch (System.Exception ex)
                 {
                     unresolvedNames.Add(name);
+                    remoteComplete = false;
                     Warn(logger, "Could not verify an existing attachment; retaining it without replacement.", ex);
                 }
             }
 
-            foreach (var file in files)
+            try
             {
-                if (existingHashes.Contains(file.Hash) || unresolvedNames.Contains(file.Name))
-                    continue;
+                var used = new HashSet<Payload>();
+                foreach (var link in links.ToArray())
+                {
+                    var remote = remoteFiles.SingleOrDefault(x => x.Id == link.Id);
+                    if (remote == null)
+                    {
+                        // Missing or unverified remote data is not permission to delete local files.
+                        continue;
+                    }
+                    var local = batch.Files.FirstOrDefault(x => !used.Contains(x) && x.Hash == link.Hash);
+                    if (local != null)
+                    {
+                        used.Add(local);
+                        if (remote.Hash != link.Hash)
+                            Warn(logger, "Remote attachment has changed; preserving both sides until reverse mapping.");
+                        continue;
+                    }
+                    var candidates = batch.Files.Where(x => !used.Contains(x) && string.Equals(x.Name, link.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (!CanChangeLinkedAttachment(link.Hash, remote.Hash, batch.Complete && remoteComplete) || candidates.Length > 1)
+                    {
+                        foreach (var candidate in candidates) used.Add(candidate);
+                        Warn(logger, "Attachment change is ambiguous or excluded; existing file retained.");
+                        continue;
+                    }
+                    if (candidates.Length == 1)
+                    {
+                        local = candidates[0];
+                        used.Add(local);
+                        var changed = await transport.ModifyManagedAttachment(result.Id, result.Version, "attachment-update", link.Id, local.Name, local.Mime, local.Bytes);
+                        result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, changed.Version);
+                        if (string.IsNullOrWhiteSpace(changed.ManagedId))
+                            throw new InvalidOperationException("Server did not return the new Cal-Managed-ID; attachment will be reconciled from server data.");
+                        link.Id = changed.ManagedId;
+                        link.Hash = local.Hash;
+                        link.Name = local.Name;
+                        remote.Id = link.Id;
+                        remote.Hash = link.Hash;
+                        remote.Name = link.Name;
+                    }
+                    else
+                    {
+                        var changed = await transport.ModifyManagedAttachment(result.Id, result.Version, "attachment-remove", link.Id, null, null, null);
+                        result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, changed.Version);
+                        links.Remove(link);
+                        remoteFiles.Remove(remote);
+                    }
+                    if (batch.Links != null) batch.Links.Save(master.UID, links);
+                }
+                foreach (var local in batch.Files.Where(x => !used.Contains(x)))
+                {
+                    var same = remoteFiles.FirstOrDefault(x => x.Hash == local.Hash && string.Equals(x.Name, local.Name, StringComparison.OrdinalIgnoreCase));
+                    if (same != null)
+                    {
+                        if (!links.Any(x => x.Id == same.Id))
+                            links.Add(new AttachmentLink { Id = same.Id, Hash = same.Hash, Name = same.Name });
+                        continue;
+                    }
+                    if (unresolvedNames.Contains(local.Name) || remoteFiles.Any(x => string.Equals(x.Name, local.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        Warn(logger, "Unlinked same-name attachment retained; no unsafe replacement performed.");
+                        continue;
+                    }
+                    var changed = await transport.ModifyManagedAttachment(result.Id, result.Version, "attachment-add", null, local.Name, local.Mime, local.Bytes);
+                    result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, changed.Version);
+                    if (string.IsNullOrWhiteSpace(changed.ManagedId))
+                        throw new InvalidOperationException("Server did not return Cal-Managed-ID; attachment will be reconciled from server data.");
+                    links.Add(new AttachmentLink { Id = changed.ManagedId, Hash = local.Hash, Name = local.Name });
+                    remoteFiles.Add(new RemoteFile { Id = changed.ManagedId, Hash = local.Hash, Name = local.Name });
+                    if (batch.Links != null) batch.Links.Save(master.UID, links);
+                }
+                if (batch.Links != null) batch.Links.Save(master.UID, links);
+            }
+            catch (System.Exception ex)
+            {
+                Warn(logger, "Managed attachment operation failed; event retained.", ex);
+                // Never retry an ambiguous POST without first reading the server state.
                 try
                 {
-                    var etag = await transport.AddManagedAttachment(result.Id, result.Version, file.Name, file.Mime, file.Bytes);
-                    result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, etag);
-                    existingHashes.Add(file.Hash);
+                    var version = await transport.RefreshManagedAttachmentVersion(result.Id);
+                    result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, version);
                 }
-                catch (System.Exception ex)
+                catch (System.Exception refreshError)
                 {
-                    Warn(logger, "Managed attachment upload failed; event retained.", ex);
-                    // An ambiguous failure may have committed server-side. Refresh the event
-                    // version before returning, and never repeat a blind POST.
-                    try
-                    {
-                        var version = await transport.RefreshManagedAttachmentVersion(result.Id);
-                        result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, version);
-                    }
-                    catch (System.Exception refreshError)
-                    {
-                        Warn(logger, "Could not refresh event version after attachment failure.", refreshError);
-                    }
-                    break;
+                    Warn(logger, "Could not refresh event version after attachment failure.", refreshError);
                 }
             }
             return result;
         }
 
-        public static async Task Import(IEvent source, AppointmentItem target, EventMappingConfiguration config, CalDavDataAccess transport, IEntitySynchronizationLogger logger)
+        public static async Task Import(IEvent source, AppointmentItem target, EventMappingConfiguration config, CalDavDataAccess transport, IEntitySynchronizationLogger logger, AttachmentLinkStore store = null)
         {
             if (!config.MapAttachments || !config.MapRegularAttachments || transport == null || source.Attachments.Count == 0)
                 return;
@@ -264,10 +435,12 @@ namespace CalDavSynchronizer.Implementation.Events
             // Hash the existing files using the same extraction path as outbound mapping.
             var scratch = new iCalendar();
             Collect(target, scratch, config, logger);
-            List<Payload> local;
-            if (!Pending.TryGetValue(scratch, out local))
-                local = new List<Payload>();
+            Batch localBatch;
+            if (!Pending.TryGetValue(scratch, out localBatch))
+                localBatch = new Batch { Complete = false };
+            var local = localBatch.Files;
             Pending.Remove(scratch);
+            var links = store == null ? new List<AttachmentLink>() : store.Read(source.UID);
             var localHashes = new HashSet<string>(local.Select(p => p.Hash), StringComparer.Ordinal);
             var localNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             using (var collection = GenericComObjectWrapper.Create(target.Attachments))
@@ -291,9 +464,14 @@ namespace CalDavSynchronizer.Implementation.Events
                         break;
                     var bytes = await transport.DownloadManagedAttachment(remote.Uri, Math.Min(maxSingle, remaining));
                     var hash = HashBytes(bytes);
-                    if (localHashes.Contains(hash))
-                        continue;
                     var name = AttachmentName(remote);
+                    var id = ManagedId(remote);
+                    if (localHashes.Contains(hash))
+                    {
+                        if (!links.Any(l => l.Id == id) && local.Any(l => l.Hash == hash && string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase)))
+                            links.Add(new AttachmentLink { Id = id, Hash = hash, Name = name });
+                        continue;
+                    }
                     // Never overwrite an existing Outlook file merely because names match.
                     if (localNames.Contains(name))
                     {
@@ -316,6 +494,8 @@ namespace CalDavSynchronizer.Implementation.Events
                     }
                     localHashes.Add(hash);
                     localNames.Add(name);
+                    if (!links.Any(l => l.Id == id))
+                        links.Add(new AttachmentLink { Id = id, Hash = hash, Name = name });
                     total += bytes.LongLength;
                     count++;
                 }
@@ -328,6 +508,12 @@ namespace CalDavSynchronizer.Implementation.Events
                     if (directory != null)
                         try { System.IO.Directory.Delete(directory, true); } catch (System.Exception) { }
                 }
+
+            }
+            if (store != null)
+            {
+                try { store.Save(source.UID, links); }
+                catch (System.Exception ex) { Warn(logger, "Could not save attachment mapping metadata.", ex); }
             }
         }
     }
@@ -362,6 +548,8 @@ namespace CalDavSynchronizer.Implementation.Events
             new System.Runtime.CompilerServices.ConditionalWeakTable<IEvent, Incoming>();
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IAppointmentItemWrapper, Incoming> IncomingWrites =
             new System.Runtime.CompilerServices.ConditionalWeakTable<IAppointmentItemWrapper, Incoming>();
+
+        public string AttachmentMetadataPath => string.IsNullOrEmpty(_path) ? null : _path + ".attachments";
 
         public FieldMappingProtection(string path)
         {
@@ -565,6 +753,7 @@ namespace CalDavSynchronizer.Implementation.Events
         private readonly ICalendarResourceResolver _calendarResourceResolver;
         private readonly CalDavDataAccess _managedAttachmentAccess;
         private readonly FieldMappingProtection _fieldProtection;
+        private readonly ManagedEventAttachments.AttachmentLinkStore _attachmentLinks;
 
         public EventEntityMapper(
             string outlookEmailAddress,
@@ -580,6 +769,7 @@ namespace CalDavSynchronizer.Implementation.Events
             _calendarResourceResolver = calendarResourceResolver ?? throw new ArgumentNullException(nameof(calendarResourceResolver));
             _managedAttachmentAccess = managedAttachmentAccess;
             _fieldProtection = fieldProtection ?? new FieldMappingProtection(null);
+            _attachmentLinks = new ManagedEventAttachments.AttachmentLinkStore(_fieldProtection.AttachmentMetadataPath);
             _outlookEmailAddress = outlookEmailAddress;
             _configuration = configuration;
             _allowOutboundLimits = allowOutboundLimits;
@@ -705,7 +895,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
             _fieldProtection.PrepareOutbound(newTargetCalender, existingTargetCalender);
             if (_configuration.MapAttachments)
-                ManagedEventAttachments.Collect(sourceWrapper.Inner, newTargetCalender, _configuration, logger);
+                ManagedEventAttachments.Collect(sourceWrapper.Inner, newTargetCalender, _configuration, logger, _attachmentLinks);
             if (_configuration.LogMappingPerformance)
                 s_logger.InfoFormat("Outbound event mapping: {0} ms, components={1}", mappingTimer.ElapsedMilliseconds, newTargetCalender.Events.Count);
             return newTargetCalender;
@@ -2221,7 +2411,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
             var mapped = Map2To1(sourceMasterEvent, sourceExceptionEvents, target, false, logger, context);
             if (_configuration.MapAttachments)
-                await ManagedEventAttachments.Import(sourceMasterEvent, mapped.Inner, _configuration, _managedAttachmentAccess, logger);
+                await ManagedEventAttachments.Import(sourceMasterEvent, mapped.Inner, _configuration, _managedAttachmentAccess, logger, _attachmentLinks);
             _fieldProtection.PrepareIncoming(sourceCalendar, mapped);
             return mapped;
         }

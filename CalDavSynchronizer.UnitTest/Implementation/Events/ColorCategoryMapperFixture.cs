@@ -104,6 +104,53 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
             Assert.That(FieldMappingProtection.Transition(state, FieldMappingProtection.OutlookBody, FieldMappingProtection.ServerBody, false, false), Is.Zero);
         }
 
+        [TestCase("old", "old", true, true)]
+        [TestCase("old", "changed", true, false)]
+        [TestCase("old", "old", false, false)]
+        [TestCase(null, null, true, false)]
+        public void AttachmentMutationRequiresVerifiedUnchangedTarget(string baseline, string target, bool complete, bool expected)
+        {
+            Assert.That(ManagedEventAttachments.CanChangeLinkedAttachment(baseline, target, complete), Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void ManagedIdIsEscapedInAttachmentAction()
+        {
+            var uri = CalDavDataAccess.BuildManagedAttachmentActionUri(new Uri("https://cal.example.com/event.ics"), "attachment-update", "a&b=中");
+            Assert.That(uri.Query, Is.EqualTo("?action=attachment-update&managed-id=a%26b%3D%E4%B8%AD"));
+            Assert.Throws<ArgumentException>(() => CalDavDataAccess.BuildManagedAttachmentActionUri(uri, "attachment-remove", null));
+        }
+
+        [TestCase("https://p222-caldav.icloud.com.cn/calendar/", "https://gateway.icloud.com.cn/caldav/a/attach/b", true)]
+        [TestCase("https://p222-caldav.icloud.com.cn/calendar/", "https://gateway.icloud.com/caldav/a/attach/b", false)]
+        [TestCase("https://p222-caldav.icloud.com.cn.evil.example/calendar/", "https://gateway.icloud.com.cn/caldav/a/attach/b", false)]
+        [TestCase("https://p222-caldav.icloud.com.cn/calendar/", "https://gateway.icloud.com.cn/other", false)]
+        public void ICloudAttachmentGatewayRestrictedToSameRealm(string calendar, string attachment, bool expected)
+        {
+            Assert.That(CalDavDataAccess.IsAllowedManagedAttachmentUri(new Uri(calendar), new Uri(attachment)), Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void AttachmentLinkStorePersistsAndRemovesLinks()
+        {
+            var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var path = System.IO.Path.Combine(directory, "attachments.state");
+            try
+            {
+                var store = new ManagedEventAttachments.AttachmentLinkStore(path);
+                store.Save("event", new List<ManagedEventAttachments.AttachmentLink> { new ManagedEventAttachments.AttachmentLink { Id = "id", Hash = "hash", Name = "图片.jpg" } });
+                var reopened = new ManagedEventAttachments.AttachmentLinkStore(path);
+                Assert.That(reopened.Read("event").Single().Name, Is.EqualTo("图片.jpg"));
+                Assert.That(reopened.Read("other"), Is.Empty);
+                reopened.Save("event", new List<ManagedEventAttachments.AttachmentLink>());
+                Assert.That(new ManagedEventAttachments.AttachmentLinkStore(path).Read("event"), Is.Empty);
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(directory)) System.IO.Directory.Delete(directory, true);
+            }
+        }
+
         [Test]
         public void AttachmentHashDetectsContentChanges()
         {

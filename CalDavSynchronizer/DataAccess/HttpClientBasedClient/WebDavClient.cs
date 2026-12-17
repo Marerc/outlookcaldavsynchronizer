@@ -137,7 +137,7 @@ namespace CalDavSynchronizer.DataAccess.HttpClientBasedClient
             }
         }
 
-        public async Task<string> PostManagedAttachment(Uri url, string etag, string fileName, string mimeType, byte[] data)
+        public async Task<(string Version, string ManagedId)> PostManagedAttachment(Uri url, string etag, string fileName, string mimeType, byte[] data)
         {
             if (_httpClient == null)
                 _httpClient = await _httpClientFactory();
@@ -146,14 +146,22 @@ namespace CalDavSynchronizer.DataAccess.HttpClientBasedClient
                 request.Headers.UserAgent.Add(_productInfo);
                 if (!string.IsNullOrEmpty(etag))
                     request.Headers.TryAddWithoutValidation("If-Match", _sendEtagsWithoutQuote ? etag.Trim('"') : etag);
-                request.Content = new ByteArrayContent(data);
-                MediaTypeHeaderValue contentType;
-                request.Content.Headers.ContentType = MediaTypeHeaderValue.TryParse(mimeType, out contentType) ? contentType : new MediaTypeHeaderValue("application/octet-stream");
-                request.Content.Headers.ContentDisposition = new ContentDispositionHeaderValue("attachment") { FileNameStar = fileName };
+
+                if (data != null)
+                {
+                    request.Content = new ByteArrayContent(data);
+                    MediaTypeHeaderValue contentType;
+                    request.Content.Headers.ContentType = MediaTypeHeaderValue.TryParse(mimeType, out contentType) ? contentType : new MediaTypeHeaderValue("application/octet-stream");
+                    request.Content.Headers.ContentDisposition = new ContentDispositionHeaderValue("attachment") { FileNameStar = fileName };
+                }
+                request.Headers.TryAddWithoutValidation("Prefer", "return=representation");
                 using (var response = await _httpClient.SendAsync(request))
                 {
                     await EnsureSuccessStatusCode(response);
-                    return response.Headers.ETag == null ? null : response.Headers.ETag.ToString();
+                    System.Collections.Generic.IEnumerable<string> managedIds;
+                    var managedId = response.Headers.TryGetValues("Cal-Managed-ID", out managedIds)
+                        ? System.Linq.Enumerable.FirstOrDefault(managedIds) : null;
+                    return (response.Headers.ETag == null ? null : response.Headers.ETag.ToString(), managedId);
                 }
             }
         }
