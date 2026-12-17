@@ -27,6 +27,7 @@ using CalDavSynchronizer.DataAccess;
 using CalDavSynchronizer.DDayICalWorkaround;
 using CalDavSynchronizer.Diagnostics;
 using CalDavSynchronizer.Implementation.TimeRangeFiltering;
+using CalDavSynchronizer.Implementation.Events;
 using CalDavSynchronizer.Utilities;
 using DDay.iCal;
 using DDay.iCal.Serialization;
@@ -58,6 +59,8 @@ namespace CalDavSynchronizer.Implementation
         private readonly IDateTimeRangeProvider _dateTimeRangeProvider;
         private readonly bool _deleteAndCreateOnUpdateError403;
         private readonly IEqualityComparer<string> _versionComparer;
+        private readonly int _maxEventKiB;
+        private readonly bool _logPerformance;
 
 
         public CalDavRepository(
@@ -66,11 +69,13 @@ namespace CalDavSynchronizer.Implementation
             CalDavRepository.EntityType entityType,
             IDateTimeRangeProvider dateTimeRangeProvider,
             bool deleteAndCreateOnUpdateError403,
-            IEqualityComparer<string> versionComparer)
+            IEqualityComparer<string> versionComparer, int maxEventKiB = 0, bool logPerformance = false)
         {
             if (versionComparer == null) throw new ArgumentNullException(nameof(versionComparer));
             _deleteAndCreateOnUpdateError403 = deleteAndCreateOnUpdateError403;
             _versionComparer = versionComparer;
+            _maxEventKiB = maxEventKiB;
+            _logPerformance = logPerformance;
             _calDavDataAccess = calDavDataAccess;
             _calendarSerializer = calendarSerializer;
             _entityType = entityType;
@@ -194,7 +199,10 @@ namespace CalDavSynchronizer.Implementation
                         lock (result)
                         {
                             foreach (var calendar in threadLocal.Item2)
+                            {
+                                ManagedEventAttachments.BindResource(calendar.Item2, calendar.Item1);
                                 result.Add(EntityWithId.Create(calendar.Item1, calendar.Item2));
+                            }
                         }
                     });
 
@@ -223,13 +231,22 @@ namespace CalDavSynchronizer.Implementation
             using (AutomaticStopwatch.StartDebug(s_logger))
             {
                 var updatedEntity = await entityModifier(entityToUpdate);
+                if (ManagedEventAttachments.IsAttachmentOnly(updatedEntity))
+                    return await ManagedEventAttachments.Upload(_calDavDataAccess, updatedEntity,
+                        new EntityVersion<WebResourceName, string>(entityId, entityVersion), logger);
                 try
                 {
-                    return await _calDavDataAccess.TryUpdateEntity(entityId, entityVersion, SerializeCalendar(updatedEntity));
+                    var result = await WriteWithSizeRetry(updatedEntity, payload => _calDavDataAccess.TryUpdateEntity(entityId, entityVersion, payload));
+                    if (result != null) FieldMappingProtection.CommitOutbound(updatedEntity);
+                    return await ManagedEventAttachments.Upload(_calDavDataAccess, updatedEntity, result, logger);
                 }
                 catch (WebDavClientException ex)
                 {
-                    if (_deleteAndCreateOnUpdateError403 && ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                    if (_deleteAndCreateOnUpdateError403 && ex.StatusCode == System.Net.HttpStatusCode.Forbidden &&
+                        (_entityType != CalDavRepository.EntityType.Event ||
+                         (!FieldMappingProtection.HasProtectedFields(updatedEntity) &&
+                          !ManagedEventAttachments.HasPendingAttachments(updatedEntity) &&
+                          !updatedEntity.Events.Any(e => e.Attachments.Count > 0))))
                     {
                         s_logger.Warn("Server returned '403' ('Forbidden') for update, trying Delete and Recreate instead...");
                         logger.LogWarning("Server returned '403' ('Forbidden') for update, trying Delete and Recreate instead...");
@@ -261,14 +278,120 @@ namespace CalDavSynchronizer.Implementation
                 var uid = newCalendar.Events.Count > 0 ? newCalendar.Events[0].UID : newCalendar.Todos[0].UID;
                 const int maximumNameLength = 255;
                 var name = uid.Length <= maximumNameLength ? uid : Guid.NewGuid().ToString();
-                return await _calDavDataAccess.CreateEntity(SerializeCalendar(newCalendar), name);
+                var result = await WriteWithSizeRetry(newCalendar, payload => _calDavDataAccess.CreateEntity(payload, name));
+                if (result != null) FieldMappingProtection.CommitOutbound(newCalendar);
+                return await ManagedEventAttachments.Upload(_calDavDataAccess, newCalendar, result, null);
             }
         }
 
 
+        private async Task<EntityVersion<WebResourceName, string>> WriteWithSizeRetry(IICalendar calendar, Func<string, Task<EntityVersion<WebResourceName, string>>> write)
+        {
+            var payload = SerializeCalendar(calendar);
+            FieldMappingProtection.ProtectBeforeOutbound(calendar);
+            try
+            {
+                return await write(payload);
+            }
+            catch (WebDavClientException ex) when ((int)ex.StatusCode == 507 && _entityType == CalDavRepository.EntityType.Event && _maxEventKiB > 0)
+            {
+                var reduced = ReduceEventPayload(calendar, _calendarSerializer, Math.Max(1024L, System.Text.Encoding.UTF8.GetByteCount(payload) / 2L));
+                if (System.Text.Encoding.UTF8.GetByteCount(reduced) >= System.Text.Encoding.UTF8.GetByteCount(payload))
+                    throw;
+                s_logger.Warn("Retrying oversized calendar once with a smaller optional payload after HTTP 507.");
+                FieldMappingProtection.ProtectBeforeOutbound(calendar);
+                return await write(reduced);
+            }
+        }
+
         private string SerializeCalendar(IICalendar calendar)
         {
-            return _calendarSerializer.SerializeToString(calendar);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var payload = _calendarSerializer.SerializeToString(calendar);
+            if (_entityType == CalDavRepository.EntityType.Event && (_maxEventKiB > 0 || _logPerformance))
+            {
+                var bytes = System.Text.Encoding.UTF8.GetByteCount(payload);
+                if (_logPerformance)
+                    s_logger.InfoFormat("Calendar serialization: {0} bytes, {1} ms", bytes, timer.ElapsedMilliseconds);
+                if (_maxEventKiB > 0 && bytes > (long)_maxEventKiB * 1024)
+                    {
+                    payload = ReduceEventPayload(calendar, _calendarSerializer, (long)_maxEventKiB * 1024);
+                    s_logger.WarnFormat("Reduced oversized calendar from {0} to {1} UTF-8 bytes.", bytes, System.Text.Encoding.UTF8.GetByteCount(payload));
+                }
+            }
+            return payload;
+        }
+
+        // Keep the essential VEVENT structure, including recurrence exceptions and time zones.
+        public static string ReduceEventPayload(IICalendar calendar, IStringSerializer serializer, long maxBytes)
+        {
+            Func<string> serialize = () => serializer.SerializeToString(calendar);
+            Func<string, long> size = value => System.Text.Encoding.UTF8.GetByteCount(value);
+            var payload = serialize();
+            if (maxBytes <= 0 || size(payload) <= maxBytes)
+                return payload;
+
+            foreach (var item in calendar.Events)
+            {
+                if (!FieldMappingProtection.IsServerOwnedBody(calendar, item) && (item.Properties["X-ALT-DESC"] != null))
+                {
+                    item.Properties.Remove("X-ALT-DESC");
+                    if ((item.Properties["X-CDS-OMITTED-RICH-BODY"] == null))
+                        item.Properties.Add(new CalendarProperty("X-CDS-OMITTED-RICH-BODY", "TRUE"));
+                }
+            }
+            payload = serialize();
+            if (size(payload) <= maxBytes)
+                return payload;
+
+            // Preserve as much of the text as the actual escaped/folded serialization permits.
+            var descriptions = calendar.Events.Select(e => e.Description ?? string.Empty).ToArray();
+            var protectedBodies = calendar.Events.Select(e => FieldMappingProtection.IsServerOwnedBody(calendar, e)).ToArray();
+            for (var i = 0; i < calendar.Events.Count; i++)
+            {
+                if (protectedBodies[i] || descriptions[i].Length == 0)
+                    continue;
+                var item = calendar.Events[i];
+                if ((item.Properties["X-CDS-OMITTED-BODY"] == null))
+                    item.Properties.Add(new CalendarProperty("X-CDS-OMITTED-BODY", "TRUE"));
+                item.Description = string.Empty;
+            }
+            payload = serialize();
+            if (size(payload) <= maxBytes)
+            {
+                // Distribute available space proportionally, avoiding surrogate splitting.
+                int low = 0, high = 1000;
+                while (low < high)
+                {
+                    int mid = (low + high + 1) / 2;
+                    for (var i = 0; i < descriptions.Length; i++)
+                    {
+                        if (protectedBodies[i]) continue;
+                        int length = (int)((long)descriptions[i].Length * mid / 1000);
+                        if (length > 0 && length < descriptions[i].Length && char.IsHighSurrogate(descriptions[i][length - 1]))
+                            length--;
+                        calendar.Events[i].Description = descriptions[i].Substring(0, length);
+                    }
+                    if (size(serialize()) <= maxBytes)
+                        low = mid;
+                    else
+                        high = mid - 1;
+                }
+                for (var i = 0; i < descriptions.Length; i++)
+                {
+                    if (protectedBodies[i]) continue;
+                        int length = (int)((long)descriptions[i].Length * low / 1000);
+                    if (length > 0 && length < descriptions[i].Length && char.IsHighSurrogate(descriptions[i][length - 1]))
+                        length--;
+                    calendar.Events[i].Description = descriptions[i].Substring(0, length);
+                }
+                return serialize();
+            }
+
+            // Never remove scheduling metadata automatically: it can trigger invitations
+            // or violate server permissions. Upload the smallest safe representation.
+            // The configured size is a soft target if essential data alone exceeds it.
+            return payload;
         }
 
         private static bool TryDeserializeCalendar(

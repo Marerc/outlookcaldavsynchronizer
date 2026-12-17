@@ -42,6 +42,103 @@ namespace CalDavSynchronizer.DataAccess
         {
         }
 
+        private bool _managedAttachmentPostUnsupported;
+        private DateTime _managedAttachmentPostRetryAfterUtc;
+
+        public static bool CanRetryManagedAttachmentPost(int statusCode, string etag, TimeSpan delay)
+        {
+            // Retry only an explicit rate-limit rejection, with an existing conditional
+            // ETag. Never blindly repeat a timed-out or ambiguous mutation.
+            return statusCode == 429 && !string.IsNullOrEmpty(etag) &&
+                delay >= TimeSpan.Zero && delay <= TimeSpan.FromSeconds(2);
+        }
+
+        public static Uri BuildManagedAttachmentActionUri(Uri eventUri, string action, string managedId)
+        {
+            if (action != "attachment-add" && action != "attachment-update" && action != "attachment-remove")
+                throw new ArgumentException("Invalid managed attachment action.", nameof(action));
+            if (action != "attachment-add" && string.IsNullOrEmpty(managedId))
+                throw new ArgumentException("Managed-ID is required.", nameof(managedId));
+            var query = "action=" + action;
+            if (action != "attachment-add")
+                query += "&managed-id=" + Uri.EscapeDataString(managedId);
+            return new UriBuilder(eventUri) { Query = query }.Uri;
+        }
+
+        public async Task<(string Version, string ManagedId)> ModifyManagedAttachment(WebResourceName id, string etag, string action, string managedId, string fileName, string mimeType, byte[] data)
+        {
+            var client = _webDavClient as CalDavSynchronizer.DataAccess.HttpClientBasedClient.WebDavClient;
+            if (client == null)
+                throw new NotSupportedException("Managed attachments are not supported by this transport.");
+            var eventUri = new Uri(_serverUrl, id.OriginalAbsolutePath);
+            if (_managedAttachmentPostUnsupported)
+                throw new NotSupportedException("Managed attachment operations are not supported by this server.");
+            if (_managedAttachmentPostRetryAfterUtc > DateTime.UtcNow)
+                throw new InvalidOperationException("Managed attachment operations are temporarily postponed by server rate limiting.");
+            var actionUri = BuildManagedAttachmentActionUri(eventUri, action, managedId);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    var result = await client.PostManagedAttachment(actionUri, etag, fileName, mimeType, data);
+                    return (result.Version ?? await GetEtag(eventUri), result.ManagedId);
+                }
+                catch (CalDavSynchronizer.Implementation.WebRepositoryOverloadException ex)
+                {
+                    var now = DateTime.UtcNow;
+                    var until = ex.RetryAfter ?? now.AddMinutes(1);
+                    if (until < now) until = now;
+                    _managedAttachmentPostRetryAfterUtc = until;
+                    if (attempt != 0 || !CanRetryManagedAttachmentPost(429, etag, until - now))
+                        throw;
+                    await Task.Delay(until - now);
+                }
+                catch (WebDavClientException ex) when ((int?)ex.StatusCode == 405 || (int?)ex.StatusCode == 501)
+                {
+                    _managedAttachmentPostUnsupported = true;
+                    throw;
+                }
+            }
+        }
+
+        public Task<string> RefreshManagedAttachmentVersion(WebResourceName id)
+        {
+            return GetEtag(new Uri(_serverUrl, id.OriginalAbsolutePath));
+        }
+
+        public static bool IsAllowedManagedAttachmentUri(Uri calendarUri, Uri attachmentUri)
+        {
+            if (calendarUri == null || attachmentUri == null || !calendarUri.IsAbsoluteUri || !attachmentUri.IsAbsoluteUri ||
+                !string.IsNullOrEmpty(attachmentUri.UserInfo) || !string.IsNullOrEmpty(attachmentUri.Fragment))
+                return false;
+            if (attachmentUri.Scheme != Uri.UriSchemeHttps || calendarUri.Scheme != Uri.UriSchemeHttps)
+                return false;
+            if (string.Equals(calendarUri.Host, attachmentUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                calendarUri.Port == attachmentUri.Port)
+                return true;
+            // Apple publishes attachment URLs on a separate, fixed gateway host.
+            // Restrict to the same iCloud realm, HTTPS default port and CalDAV path.
+            if (!calendarUri.IsDefaultPort || !attachmentUri.IsDefaultPort ||
+                !attachmentUri.AbsolutePath.StartsWith("/caldav/", StringComparison.Ordinal))
+                return false;
+            foreach (var realm in new[] { "icloud.com", "icloud.com.cn" })
+                if ((string.Equals(calendarUri.Host, realm, StringComparison.OrdinalIgnoreCase) ||
+                     calendarUri.Host.EndsWith("." + realm, StringComparison.OrdinalIgnoreCase)) &&
+                    string.Equals(attachmentUri.Host, "gateway." + realm, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+
+        public async Task<byte[]> DownloadManagedAttachment(Uri attachmentUri, long maxBytes)
+        {
+            if (!IsAllowedManagedAttachmentUri(_serverUrl, attachmentUri))
+                throw new InvalidOperationException("Managed attachment URL is outside the authenticated HTTPS calendar origin.");
+            var client = _webDavClient as CalDavSynchronizer.DataAccess.HttpClientBasedClient.WebDavClient;
+            if (client == null)
+                throw new NotSupportedException("Managed attachment download is not supported by this transport.");
+            return await client.GetManagedAttachment(attachmentUri, maxBytes);
+        }
+
         public Task<bool> IsCalendarAccessSupported()
         {
             return HasOption("calendar-access");

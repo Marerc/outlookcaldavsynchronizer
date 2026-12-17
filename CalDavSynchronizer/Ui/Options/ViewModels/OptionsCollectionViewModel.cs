@@ -278,8 +278,40 @@ namespace CalDavSynchronizer.Ui.Options.ViewModels
                 }
             }
 
+            if (isValid)
+            {
+                var profiles = GetOptionsCollection();
+                for (int i = 0; i < profiles.Length; i++)
+                    for (int j = i + 1; j < profiles.Length; j++)
+                        if (HasConflictingServerWriters(profiles[i], profiles[j]))
+                        {
+                            errorMessageBuilder.AppendLine(string.Format("Profiles '{0}' and '{1}' write to the same server collection with a potentially destructive synchronization mode. Use separate collections or disable one profile.", profiles[i].Name, profiles[j].Name));
+                            isValid = false;
+                        }
+            }
             errorMessage = errorMessageBuilder.ToString();
             return isValid;
+        }
+
+        public static bool HasConflictingServerWriters(Contracts.Options a, Contracts.Options b)
+        {
+            if (a.Inactive || b.Inactive || string.IsNullOrWhiteSpace(a.CalenderUrl) || string.IsNullOrWhiteSpace(b.CalenderUrl))
+                return false;
+            Uri first, second;
+            if (!Uri.TryCreate(a.CalenderUrl, UriKind.Absolute, out first) || !Uri.TryCreate(b.CalenderUrl, UriKind.Absolute, out second))
+                return false;
+            if (!string.Equals(first.GetLeftPart(UriPartial.Authority), second.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(first.AbsolutePath.TrimEnd('/'), second.AbsolutePath.TrimEnd('/'), StringComparison.Ordinal) ||
+                !string.Equals(first.Query, second.Query, StringComparison.Ordinal))
+                return false;
+            var aWrites = a.SynchronizationMode == Implementation.SynchronizationMode.ReplicateOutlookIntoServer ||
+                a.SynchronizationMode == Implementation.SynchronizationMode.MergeOutlookIntoServer ||
+                a.SynchronizationMode == Implementation.SynchronizationMode.MergeInBothDirections;
+            var bWrites = b.SynchronizationMode == Implementation.SynchronizationMode.ReplicateOutlookIntoServer ||
+                b.SynchronizationMode == Implementation.SynchronizationMode.MergeOutlookIntoServer ||
+                b.SynchronizationMode == Implementation.SynchronizationMode.MergeInBothDirections;
+            return aWrites && bWrites && (a.SynchronizationMode != Implementation.SynchronizationMode.MergeOutlookIntoServer ||
+                b.SynchronizationMode != Implementation.SynchronizationMode.MergeOutlookIntoServer);
         }
 
         private void Add()

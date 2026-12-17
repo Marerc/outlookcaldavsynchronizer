@@ -106,6 +106,67 @@ namespace CalDavSynchronizer.DataAccess.HttpClientBasedClient
             }
         }
 
+        public async Task<byte[]> GetManagedAttachment(Uri url, long maxBytes)
+        {
+            if (maxBytes <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxBytes));
+            if (_httpClient == null)
+                _httpClient = await _httpClientFactory();
+            using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+            using (var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            {
+                request.Headers.UserAgent.Add(_productInfo);
+                using (var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token))
+                {
+                    await EnsureSuccessStatusCode(response);
+                    if (response.Content.Headers.ContentLength > maxBytes)
+                        throw new InvalidOperationException("Managed attachment exceeds the configured size limit.");
+                    using (var stream = await response.Content.ReadAsStreamAsync())
+                    using (var buffer = new MemoryStream())
+                    {
+                        var chunk = new byte[8192];
+                        int count;
+                        while ((count = await stream.ReadAsync(chunk, 0, chunk.Length, timeout.Token)) > 0)
+                        {
+                            if (buffer.Length + count > maxBytes)
+                                throw new InvalidOperationException("Managed attachment exceeds the configured size limit.");
+                            buffer.Write(chunk, 0, count);
+                        }
+                        return buffer.ToArray();
+                    }
+                }
+            }
+        }
+
+        public async Task<(string Version, string ManagedId)> PostManagedAttachment(Uri url, string etag, string fileName, string mimeType, byte[] data)
+        {
+            if (_httpClient == null)
+                _httpClient = await _httpClientFactory();
+            using (var request = new HttpRequestMessage(HttpMethod.Post, url))
+            {
+                request.Headers.UserAgent.Add(_productInfo);
+                if (!string.IsNullOrEmpty(etag))
+                    request.Headers.TryAddWithoutValidation("If-Match", _sendEtagsWithoutQuote ? etag.Trim('"') : etag);
+
+                if (data != null)
+                {
+                    request.Content = new ByteArrayContent(data);
+                    MediaTypeHeaderValue contentType;
+                    request.Content.Headers.ContentType = MediaTypeHeaderValue.TryParse(mimeType, out contentType) ? contentType : new MediaTypeHeaderValue("application/octet-stream");
+                    request.Content.Headers.ContentDisposition = new ContentDispositionHeaderValue("attachment") { FileNameStar = fileName };
+                }
+                request.Headers.TryAddWithoutValidation("Prefer", "return=representation");
+                using (var response = await _httpClient.SendAsync(request))
+                {
+                    await EnsureSuccessStatusCode(response);
+                    System.Collections.Generic.IEnumerable<string> managedIds;
+                    var managedId = response.Headers.TryGetValues("Cal-Managed-ID", out managedIds)
+                        ? System.Linq.Enumerable.FirstOrDefault(managedIds) : null;
+                    return (response.Headers.ETag == null ? null : response.Headers.ETag.ToString(), managedId);
+                }
+            }
+        }
+
         private async Task<Tuple<HttpResponseHeaders, HttpResponseMessage, Uri>> ExecuteWebDavRequest(
             Uri url,
             string httpMethod,

@@ -414,7 +414,7 @@ namespace CalDavSynchronizer.Scheduling
                 CalDavRepository.EntityType.Event,
                 dateTimeRangeProvider,
                 options.ServerAdapterType == ServerAdapterType.WebDavHttpClientBasedWithGoogleOAuth,
-                btypeVersionComparer);
+                btypeVersionComparer, mappingParameters.MaxEventKiB, mappingParameters.LogMappingPerformance);
 
             componentsToFill.CalDavRepository = btypeRepository;
 
@@ -435,7 +435,8 @@ namespace CalDavSynchronizer.Scheduling
                 mappingParameters,
                 configuredEventTimeZoneOrNull,
                 _outlookSession.TimeZones,
-                new CalendarResourceResolver(calDavDataAccess));
+                new CalendarResourceResolver(calDavDataAccess), true, calDavDataAccess as CalDavDataAccess,
+                new FieldMappingProtection(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(storageDataDirectory.TrimEnd('\\', '/')), "field-mapping-" + options.Id.ToString("N") + ".state")));
 
             var outlookEventRelationDataFactory = new OutlookEventRelationDataFactory();
 
@@ -480,7 +481,7 @@ namespace CalDavSynchronizer.Scheduling
                 new VersionAwareToStateAwareEntityRepositoryAdapter<AppointmentId, DateTime, IEventSynchronizationContext, int>(atypeRepository, atypeIdEqualityComparer, _atypeVersionComparer),
                 options.UseWebDavCollectionSync ? btypeRepository : (IStateAwareEntityRepository<WebResourceName, string, IEventSynchronizationContext, string>) new VersionAwareToStateAwareEntityRepositoryAdapter<WebResourceName, string, IEventSynchronizationContext, string>(btypeRepository, btypeIdEqualityComparer, btypeVersionComparer),
                 options.UseWebDavCollectionSync ? new StateTokensDataAccess<int, string>(storageDataDirectory) : NullStateTokensDataAccess<int, string>.Instance,
-                new EventSynchronizationInterceptorFactory());
+                new EventSynchronizationInterceptorFactory(mappingParameters.MapAttachments ? entityMapper.AttachmentLinks : null, options.SynchronizationMode));
 
             return new OutlookEventSynchronizer<WebResourceName, string>(
                 new ContextCreatingSynchronizerDecorator<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext>(

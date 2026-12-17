@@ -34,7 +34,7 @@ using GenSync.Synchronization;
 using log4net;
 using log4net.Core;
 using NUnit.Framework;
-using Rhino.Mocks;
+using Moq;
 
 namespace CalDavSynchronizer.UnitTest.Scheduling
 {
@@ -43,7 +43,8 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
     {
         private const int MaxSucessiveWarnings = 2;
 
-        private ISynchronizerFactory _synchronizerFactory;
+        private Mock<ISynchronizerFactory> _synchronizerFactory;
+        private ILog _originalLogger;
         private SynchronizationProfileRunner _synchronizationProfileRunner;
         private TestSynchronizationReportSink _synchronizationReportSink;
         private StubDateTimeProvider _dateTimeProvider;
@@ -52,35 +53,40 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
         [SetUp]
         public void SetUp()
         {
-            _synchronizerFactory = MockRepository.GenerateStub<ISynchronizerFactory>();
+            _loggedInfoMessages.Clear();
+            _synchronizerFactory = new Mock<ISynchronizerFactory>();
             _dateTimeProvider = new StubDateTimeProvider();
             _synchronizationReportSink = new TestSynchronizationReportSink();
             _synchronizationProfileRunner = new SynchronizationProfileRunner(
-                _synchronizerFactory,
+                _synchronizerFactory.Object,
                 _synchronizationReportSink,
-                MockRepository.GenerateStub<IFolderChangeWatcherFactory>(),
+                Mock.Of<IFolderChangeWatcherFactory>(),
                 delegate { },
-                MockRepository.GenerateStub<ISynchronizationRunLogger>(),
+                Mock.Of<ISynchronizationRunLogger>(),
                 _dateTimeProvider,
                 new Guid());
 
-            var logger = MockRepository.GenerateStub<ILog>();
-            logger
-                .Expect(_ => _.Info(null))
-                .IgnoreArguments()
-                .WhenCalled(_ => _loggedInfoMessages.Add((string) _.Arguments[0]));
-            logger
-                .Expect(_ => _.Logger)
-                .Return(MockRepository.GenerateStub<ILogger>());
+            var logger = new Mock<ILog>();
+            logger.Setup(l => l.Info(It.IsAny<object>()))
+                .Callback<object>(message => _loggedInfoMessages.Add((string)message));
+            logger.SetupGet(l => l.Logger).Returns(Mock.Of<ILogger>());
+            _originalLogger = (ILog)typeof(SynchronizationProfileRunner).GetField("s_logger",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic).GetValue(null);
+            SetSynchronizationProfileRunnerLogger(logger.Object);
+        }
 
-            SetSynchronizationProfileRunnerLogger(logger);
+        [TearDown]
+        public void TearDown()
+        {
+            if (_originalLogger != null)
+                SetSynchronizationProfileRunnerLogger(_originalLogger);
         }
 
         async Task SetupSynchronizerFactory(IOutlookSynchronizer synchronizer)
         {
             var options = new Options {SynchronizationIntervalInMinutes = 1, Name = "TestProfile"};
             var generalOptions = new GeneralOptions {MaxSucessiveWarnings = MaxSucessiveWarnings};
-            _synchronizerFactory.Expect(f => f.CreateSynchronizer(options, generalOptions)).Return(Task.FromResult<IOutlookSynchronizer>(synchronizer));
+            _synchronizerFactory.Setup(f => f.CreateSynchronizer(options, generalOptions)).Returns(Task.FromResult(synchronizer));
             await _synchronizationProfileRunner.UpdateOptions(options, generalOptions);
         }
 
@@ -101,7 +107,7 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
 
             synchronizer.FinishSynchronizationEvent.Set();
 
-            synchronizationTask1.Wait();
+            await synchronizationTask1;
 
             Assert.That(synchronizer.RunCount, Is.EqualTo(2));
         }
@@ -241,18 +247,17 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
 
         private async Task SetupWithMock(SynchronizerMockBehavior mockBehavior)
         {
-            var synchronizer = MockRepository.GenerateStrictMock<IOutlookSynchronizer>();
-            await SetupSynchronizerFactory(synchronizer);
+            var synchronizer = new Mock<IOutlookSynchronizer>(MockBehavior.Strict);
+            await SetupSynchronizerFactory(synchronizer.Object);
 
             _dateTimeProvider.Now = new DateTime(2000, 1, 1);
 
-            synchronizer
-                .Expect(_ => synchronizer.Synchronize(Arg<ISynchronizationLogger>.Is.NotNull))
-                .Return(Task.FromResult(0))
-                .WhenCalled(_ =>
+            synchronizer.Setup(x => x.Synchronize(It.Is<ISynchronizationLogger>(l => l != null)))
+                .Returns(() =>
                 {
                     if (mockBehavior.ThrowOverloadException)
                         throw new WebRepositoryOverloadException(null, new Exception());
+                    return Task.CompletedTask;
                 });
         }
 
@@ -266,15 +271,13 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
         [Test]
         public async Task RunAndRescheduleNoThrow_SynchronizerThrowsOverloadExceptionWithPostponeDate_DoesntReportAnErrorAndWaitsTilDatePassed()
         {
-            var synchronizer = MockRepository.GenerateStrictMock<IOutlookSynchronizer>();
-            await SetupSynchronizerFactory(synchronizer);
+            var synchronizer = new Mock<IOutlookSynchronizer>(MockBehavior.Strict);
+            await SetupSynchronizerFactory(synchronizer.Object);
 
             _dateTimeProvider.Now = new DateTime(2000, 1, 1);
 
-            synchronizer
-                .Expect(_ => synchronizer.Synchronize(Arg<ISynchronizationLogger>.Is.NotNull))
-                .Throw(new WebRepositoryOverloadException(new DateTime(2000, 1, 5), new Exception()))
-                .Repeat.Once();
+            synchronizer.Setup(x => x.Synchronize(It.Is<ISynchronizationLogger>(l => l != null)))
+                .Throws(new WebRepositoryOverloadException(new DateTime(2000, 1, 5), new Exception()));
 
             await _synchronizationProfileRunner.RunAndRescheduleNoThrow(false);
             _dateTimeProvider.Now += TimeSpan.FromMinutes(5);
@@ -284,14 +287,14 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
             _dateTimeProvider.Now += TimeSpan.FromMinutes(5);
             await _synchronizationProfileRunner.RunAndRescheduleNoThrow(false);
 
-            synchronizer.VerifyAllExpectations();
+            synchronizer.Verify(x => x.Synchronize(It.Is<ISynchronizationLogger>(l => l != null)), Times.Once);
 
             Assert.That(
                 _loggedInfoMessages.Count,
                 Is.EqualTo(3));
 
             Assert.That(
-                _loggedInfoMessages.All(m => m == "Profile 'TestProfile' will not run, since it is postponed until '05.01.2000 00:00:00'"),
+                _loggedInfoMessages.All(m => m == $"Profile 'TestProfile' will not run, since it is postponed until '{new DateTime(2000, 1, 5)}'"),
                 Is.True);
 
             Assert.That(
@@ -306,12 +309,9 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
 
             _dateTimeProvider.Now += TimeSpan.FromDays(5);
 
-            synchronizer.BackToRecord();
-            synchronizer
-                .Expect(_ => synchronizer.Synchronize(Arg<ISynchronizationLogger>.Is.NotNull))
-                .Return(Task.FromResult(0))
-                .Repeat.Times(4);
-            synchronizer.Replay();
+            synchronizer.Invocations.Clear();
+            synchronizer.Setup(x => x.Synchronize(It.Is<ISynchronizationLogger>(l => l != null)))
+                .Returns(Task.CompletedTask);
 
             await _synchronizationProfileRunner.RunAndRescheduleNoThrow(false);
             _dateTimeProvider.Now += TimeSpan.FromMinutes(5);
@@ -321,7 +321,7 @@ namespace CalDavSynchronizer.UnitTest.Scheduling
             _dateTimeProvider.Now += TimeSpan.FromMinutes(5);
             await _synchronizationProfileRunner.RunAndRescheduleNoThrow(false);
 
-            synchronizer.VerifyAllExpectations();
+            synchronizer.Verify(x => x.Synchronize(It.Is<ISynchronizationLogger>(l => l != null)), Times.Exactly(4));
 
             Assert.That(
                 _synchronizationReportSink.Reports.Count,

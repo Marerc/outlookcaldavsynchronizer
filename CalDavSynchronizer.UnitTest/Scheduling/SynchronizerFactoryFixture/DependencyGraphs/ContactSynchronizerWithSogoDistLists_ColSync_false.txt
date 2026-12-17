@@ -21,6 +21,7 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   |   |   |   CardDavRepository<Int32>
 |   |   |   |   |   |   |   vCardStandardWriter
 |   |   |   ContactMatchDataFactory
+|   |   |   DateTimeEqualityComparer
 |   |   |   EntityRelationDataAccess<String, DateTime, OutlookContactRelationData, WebResourceName, String>
 |   |   |   EntitySyncStateChunkCreator<String, DateTime, IContactItemWrapper, WebResourceName, String, vCard, ICardDavRepositoryLogger>
 |   |   |   EntitySyncStateFactory<String, DateTime, IContactItemWrapper, WebResourceName, String, vCard, ICardDavRepositoryLogger>
@@ -28,7 +29,6 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   ExceptionHandlingStrategy
 |   |   |   FullEntitySynchronizationLoggerFactory<String, IContactItemWrapper, WebResourceName, vCard>
 |   |   |   |   NullEntityLogMessageFactory<IContactItemWrapper, vCard>
-|   |   |   GenericEqualityComparer<DateTime>
 |   |   |   GenericEqualityComparer<String>
 |   |   |   GenericEqualityComparer<String>
 |   |   |   IdentityMatchDataFactory<vCard>
@@ -60,8 +60,8 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   |   EntitySyncStateFactory<String, DateTime, IContactItemWrapper, WebResourceName, String, vCard, ICardDavRepositoryLogger>
 |   |   |   |   |   EntitySyncStateEnvironment<String, DateTime, IContactItemWrapper, WebResourceName, String, vCard, ICardDavRepositoryLogger>
 |   |   |   VersionAwareToStateAwareEntityRepositoryAdapter<String, DateTime, ICardDavRepositoryLogger, Int32>
+|   |   |   |   DateTimeEqualityComparer
 |   |   |   |   GenericEqualityComparer<String>
-|   |   |   |   GenericEqualityComparer<DateTime>
 |   |   |   |   OutlookContactRepository<ICardDavRepositoryLogger>
 |   |   |   |   |   ComWrapperFactory
 |   |   |   |   |   NullDaslFilterProvider
@@ -79,6 +79,7 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   BatchEntityRepositoryAdapter<WebResourceName, String, DistributionList, DistributionListSychronizationContext>
 |   |   |   |   ExceptionHandlingStrategy
 |   |   |   |   SogoDistributionListRepository
+|   |   |   DateTimeEqualityComparer
 |   |   |   DistListEntityMatchDataFactory
 |   |   |   DistListRelationDataFactory
 |   |   |   EntityRelationDataAccess<String, DateTime, DistListRelationData, WebResourceName, String>
@@ -88,7 +89,6 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   ExceptionHandlingStrategy
 |   |   |   FullEntitySynchronizationLoggerFactory<String, IDistListItemWrapper, WebResourceName, DistributionList>
 |   |   |   |   NullEntityLogMessageFactory<IDistListItemWrapper, DistributionList>
-|   |   |   GenericEqualityComparer<DateTime>
 |   |   |   GenericEqualityComparer<String>
 |   |   |   GenericEqualityComparer<String>
 |   |   |   IdentityMatchDataFactory<DistributionList>
@@ -109,8 +109,8 @@ OutlookSynchronizer<WebResourceName, String>
 |   |   |   |   SogoDistListConflictInitialSyncStateCreationStrategyAutomatic
 |   |   |   |   |   EntitySyncStateEnvironment<String, DateTime, IDistListItemWrapper, WebResourceName, String, DistributionList, DistributionListSychronizationContext>
 |   |   |   VersionAwareToStateAwareEntityRepositoryAdapter<String, DateTime, DistributionListSychronizationContext, Int32>
+|   |   |   |   DateTimeEqualityComparer
 |   |   |   |   GenericEqualityComparer<String>
-|   |   |   |   GenericEqualityComparer<DateTime>
 |   |   |   |   OutlookDistListRepository<DistributionListSychronizationContext>
 |   |   |   |   |   ComWrapperFactory
 |   |   |   |   |   NullDaslFilterProvider

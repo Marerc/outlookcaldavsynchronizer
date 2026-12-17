@@ -27,11 +27,26 @@
                     Grid.Column="1" />
           </Grid>
                 <CheckBox IsChecked="{Binding MapBody}" ToolTip="{g:Localize Map plaintext Body of Outlook appointment to description attribute.}"><g:Localize>Map Body</g:Localize></CheckBox>
+        <DockPanel Margin="20,3,0,3" IsEnabled="{Binding MapBody}"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxBodyKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum plain text body (KiB; truncate if exceeded)" /></DockPanel>
                 <CheckBox IsEnabled="{Binding MapBody}" IsChecked="{Binding MapRtfBodyToXAltDesc}" ToolTip="{g:Localize Convert formatted RTF Body of Outlook appointment to Html and export it as X-ALT-DESC property.\&#x0a;The RTF to Html conversion is experimental inline images and some formatting properties can not be converted!\&#x0a;Be aware that some servers like Google Calendar drop this attribute!}"><g:Localize>Export Html description X-ALT-DESC converted from RTF Body</g:Localize></CheckBox>
+        <DockPanel Margin="20,3,0,3" IsEnabled="{Binding MapRtfBodyToXAltDesc}"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxHtmlKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Maximum HTML/RTF size (KiB; omit if exceeded)" /></DockPanel>
                 <CheckBox IsEnabled="{Binding MapBody}" IsChecked="{Binding MapXAltDescToRtfBody}" ToolTip="{g:Localize Convert X-ALT-DESC description Html property to RTF and set Outlook appointment RTF Body.\&#x0a;The html to RTF conversion is experimental not all Html formatting options can be converted!\&#x0a;This overwrites also the plaintext Body!}"><g:Localize>Set RTF Body from X-ALT-DESC Html description</g:Localize></CheckBox>
                 <CheckBox IsChecked="{Binding UseGlobalAppointmentId}" ToolTip="{g:Localize Use Outlook GlobalAppointmendID instead of random Guid for UID attribute in new CalDAV events. \&#x0a; Can avoid duplicate events from invitations.}"><g:Localize>Use GlobalAppointmentID for UID attribute</g:Localize></CheckBox>
         </StackPanel>
       </GroupBox>
+    <GroupBox Header="Attachment mapping">
+      <StackPanel>
+        <CheckBox IsChecked="{Binding MapAttachments}">Map attachments</CheckBox>
+        <StackPanel Margin="20,0,0,0" IsEnabled="{Binding MapAttachments}">
+          <CheckBox IsChecked="{Binding MapEmbeddedImages}">Map embedded images</CheckBox>
+          <CheckBox IsChecked="{Binding MapRegularAttachments}">Map regular attachments</CheckBox>
+          <DockPanel><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxAttachmentKiB, ValidatesOnExceptions=True}"/><TextBlock TextWrapping="Wrap">Maximum attachment size (KiB)</TextBlock></DockPanel>
+          <DockPanel><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxTotalAttachmentKiB, ValidatesOnExceptions=True}"/><TextBlock TextWrapping="Wrap">Maximum total attachment size (KiB)</TextBlock></DockPanel>
+          <DockPanel><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxAttachmentCount, ValidatesOnExceptions=True}"/><TextBlock TextWrapping="Wrap">Maximum attachment count</TextBlock></DockPanel>
+          <TextBlock TextWrapping="Wrap">Zero disables a limit. Attachment failures are warnings; the event itself is synchronized independently.</TextBlock>
+        </StackPanel>
+      </StackPanel>
+    </GroupBox>
     <GroupBox Header="{g:Localize Timezone Settings}">
         <StackPanel>
                 <CheckBox IsChecked="{Binding CreateEventsInUtc}" ToolTip="{g:Localize Use UTC instead of Outlook appointment timezone for creating events on CalDAV server. \&#x0a;Not recommended for general use \&#x0a;because recurrence exceptions over DST changes can not be mapped and \&#x0a;appointments with different start and end timezones can not be represented.}"><g:Localize>Create events on server in UTC</g:Localize></CheckBox>
@@ -64,11 +79,24 @@
     <GroupBox Header="{g:Localize Scheduling Settings}">
       <StackPanel>
         <CheckBox  IsChecked="{Binding MapAttendees}"><g:Localize>Map organizer and attendees</g:Localize></CheckBox>
+        <DockPanel Margin="20,3,0,3" IsEnabled="{Binding MapAttendees}"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding SkipAttendeesCategory, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Skip organizer and attendees for category" /></DockPanel>
+        <DockPanel Margin="20,3,0,3" IsEnabled="{Binding MapAttendees}"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxRecipientCount, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Skip organizer and attendees at recipient count" /></DockPanel>
         <CheckBox  IsEnabled="{Binding MapAttendees}" IsChecked="{Binding ScheduleAgentClient}"><g:Localize>Set SCHEDULE-AGENT=CLIENT</g:Localize></CheckBox>
         <CheckBox  IsEnabled="{Binding MapAttendees}" IsChecked="{Binding SendNoAppointmentNotifications}"><g:Localize>Do not send appointment notifications (from SOGo)</g:Localize></CheckBox>
         <CheckBox  ToolTipService.ShowDuration="60000" ToolTip="{g:Localize Set server identity as organizer of meeting and Outlook identity as delegate acting on behalf of it (SENT-BY).\&#x0a;Useful when Outlook and server identity do not match to avoid invites sent by the wrong email\&#x0a;or if meetings are created in a shared calendar on behalf of the calendar owner.}" IsEnabled="{Binding MapAttendees}" IsChecked="{Binding OrganizerAsDelegate}">
           <g:Localize>Act on behalf of server identity</g:Localize>
         </CheckBox>
+      </StackPanel>
+    </GroupBox>
+    <GroupBox Header="Calendar size and diagnostics">
+      <StackPanel>
+        <TextBlock TextWrapping="Wrap">Zero disables a numeric limit. Conditions apply to event mapping in both directions. Existing events may require a new sync after configuration changes.</TextBlock>
+
+
+
+        <DockPanel Margin="0,3"><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxEventKiB, ValidatesOnExceptions=True}" /><TextBlock TextWrapping="Wrap" Text="Target serialized calendar size (KiB; reduce optional content)" /></DockPanel>
+
+        <CheckBox IsChecked="{Binding LogMappingPerformance}">Log mapping performance (no event content)</CheckBox>
       </StackPanel>
     </GroupBox>
     <GroupBox Header="{g:Localize Outlook Settings}">

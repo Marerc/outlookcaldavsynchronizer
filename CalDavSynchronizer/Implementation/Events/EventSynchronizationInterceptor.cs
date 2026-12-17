@@ -20,6 +20,16 @@ namespace CalDavSynchronizer.Implementation.Events
     {
         private static readonly ILog s_logger = LogManager.GetLogger(MethodInfo.GetCurrentMethod().DeclaringType);
 
+        private readonly ManagedEventAttachments.AttachmentLinkStore _attachmentLinks;
+        private readonly SynchronizationMode _mode;
+        private IEntitySyncStateFactory<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext> _stateFactory;
+
+        public EventSynchronizationInterceptor(ManagedEventAttachments.AttachmentLinkStore attachmentLinks = null, SynchronizationMode mode = SynchronizationMode.MergeInBothDirections)
+        {
+            _attachmentLinks = attachmentLinks;
+            _mode = mode;
+        }
+
         private Dictionary<string, ContextWithDelete> _deletesInByGlobalAppointmentId;
         private Dictionary<string, ContextWithCreate> _createsInByGlobalAppointmentId;
 
@@ -27,6 +37,7 @@ namespace CalDavSynchronizer.Implementation.Events
             IReadOnlyList<IEntitySyncStateContext<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext>> syncStateContexts,
             IEntitySyncStateFactory<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext> stateFactory)
         {
+            _stateFactory = stateFactory;
             _deletesInByGlobalAppointmentId = new Dictionary<string, ContextWithDelete>();
             _createsInByGlobalAppointmentId = new Dictionary<string, ContextWithCreate>();
 
@@ -57,6 +68,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
             _deletesInByGlobalAppointmentId = null;
             _createsInByGlobalAppointmentId = null;
+            _stateFactory = null;
         }
 
         public void Dispose()
@@ -112,6 +124,17 @@ namespace CalDavSynchronizer.Implementation.Events
 
         public void Visit(IEntitySyncStateContext<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext> syncStateContext, DoNothing<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext> doNothing)
         {
+            if (_attachmentLinks == null || _stateFactory == null || doNothing.KnownData == null)
+                return;
+            var known = doNothing.KnownData;
+            if (known.AtypeId == null || known.BtypeId == null) return;
+            var now = DateTime.UtcNow;
+            bool outboundAllowed = _mode != SynchronizationMode.ReplicateServerIntoOutlook && _mode != SynchronizationMode.MergeServerIntoOutlook;
+            bool inboundAllowed = _mode != SynchronizationMode.ReplicateOutlookIntoServer && _mode != SynchronizationMode.MergeOutlookIntoServer;
+            if (outboundAllowed && _attachmentLinks.ClaimRetry(known.BtypeId, true, now))
+                syncStateContext.SetState(_stateFactory.Create_UpdateAtoB(known, known.AtypeVersion, known.BtypeVersion));
+            else if (inboundAllowed && _attachmentLinks.ClaimRetry(known.BtypeId, false, now))
+                syncStateContext.SetState(_stateFactory.Create_UpdateBtoA(known, known.BtypeVersion, known.AtypeVersion));
         }
 
         public void Visit(IEntitySyncStateContext<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext> syncStateContext, Discard<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext> discard)
