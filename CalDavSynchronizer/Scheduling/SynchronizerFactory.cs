@@ -481,7 +481,7 @@ namespace CalDavSynchronizer.Scheduling
                 new VersionAwareToStateAwareEntityRepositoryAdapter<AppointmentId, DateTime, IEventSynchronizationContext, int>(atypeRepository, atypeIdEqualityComparer, _atypeVersionComparer),
                 options.UseWebDavCollectionSync ? btypeRepository : (IStateAwareEntityRepository<WebResourceName, string, IEventSynchronizationContext, string>) new VersionAwareToStateAwareEntityRepositoryAdapter<WebResourceName, string, IEventSynchronizationContext, string>(btypeRepository, btypeIdEqualityComparer, btypeVersionComparer),
                 options.UseWebDavCollectionSync ? new StateTokensDataAccess<int, string>(storageDataDirectory) : NullStateTokensDataAccess<int, string>.Instance,
-                new EventSynchronizationInterceptorFactory());
+                new EventSynchronizationInterceptorFactory(mappingParameters.MapAttachments ? entityMapper.AttachmentLinks : null, options.SynchronizationMode));
 
             return new OutlookEventSynchronizer<WebResourceName, string>(
                 new ContextCreatingSynchronizerDecorator<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext>(

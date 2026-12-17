@@ -16,9 +16,19 @@ namespace CalDavSynchronizer.Implementation.Events
         : ISynchronizationInterceptorFactory<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext>
 
     {
+        private readonly ManagedEventAttachments.AttachmentLinkStore _attachmentLinks;
+        private readonly SynchronizationMode _mode;
+
+        public EventSynchronizationInterceptorFactory(ManagedEventAttachments.AttachmentLinkStore attachmentLinks = null, SynchronizationMode mode = SynchronizationMode.MergeInBothDirections)
+        {
+            _attachmentLinks = attachmentLinks;
+            _mode = mode;
+        }
+
         public ISynchronizationInterceptor<AppointmentId, DateTime, IAppointmentItemWrapper, WebResourceName, string, IICalendar, IEventSynchronizationContext> Create()
         {
-            return new EventSynchronizationInterceptor();
+            if (_attachmentLinks != null) _attachmentLinks.BeginRun();
+            return new EventSynchronizationInterceptor(_attachmentLinks, _mode);
         }
     }
 }

@@ -199,7 +199,10 @@ namespace CalDavSynchronizer.Implementation
                         lock (result)
                         {
                             foreach (var calendar in threadLocal.Item2)
+                            {
+                                ManagedEventAttachments.BindResource(calendar.Item2, calendar.Item1);
                                 result.Add(EntityWithId.Create(calendar.Item1, calendar.Item2));
+                            }
                         }
                     });
 
@@ -228,6 +231,9 @@ namespace CalDavSynchronizer.Implementation
             using (AutomaticStopwatch.StartDebug(s_logger))
             {
                 var updatedEntity = await entityModifier(entityToUpdate);
+                if (ManagedEventAttachments.IsAttachmentOnly(updatedEntity))
+                    return await ManagedEventAttachments.Upload(_calDavDataAccess, updatedEntity,
+                        new EntityVersion<WebResourceName, string>(entityId, entityVersion), logger);
                 try
                 {
                     var result = await WriteWithSizeRetry(updatedEntity, payload => _calDavDataAccess.TryUpdateEntity(entityId, entityVersion, payload));
@@ -327,10 +333,10 @@ namespace CalDavSynchronizer.Implementation
 
             foreach (var item in calendar.Events)
             {
-                if (!FieldMappingProtection.IsServerOwnedBody(calendar, item) && item.Properties.ContainsKey("X-ALT-DESC"))
+                if (!FieldMappingProtection.IsServerOwnedBody(calendar, item) && (item.Properties["X-ALT-DESC"] != null))
                 {
                     item.Properties.Remove("X-ALT-DESC");
-                    if (!item.Properties.ContainsKey("X-CDS-OMITTED-RICH-BODY"))
+                    if ((item.Properties["X-CDS-OMITTED-RICH-BODY"] == null))
                         item.Properties.Add(new CalendarProperty("X-CDS-OMITTED-RICH-BODY", "TRUE"));
                 }
             }
@@ -346,7 +352,7 @@ namespace CalDavSynchronizer.Implementation
                 if (protectedBodies[i] || descriptions[i].Length == 0)
                     continue;
                 var item = calendar.Events[i];
-                if (!item.Properties.ContainsKey("X-CDS-OMITTED-BODY"))
+                if ((item.Properties["X-CDS-OMITTED-BODY"] == null))
                     item.Properties.Add(new CalendarProperty("X-CDS-OMITTED-BODY", "TRUE"));
                 item.Description = string.Empty;
             }

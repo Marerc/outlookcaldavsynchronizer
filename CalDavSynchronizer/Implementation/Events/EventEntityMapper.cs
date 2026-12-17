@@ -52,6 +52,8 @@ namespace CalDavSynchronizer.Implementation.Events
             public readonly List<Payload> Files = new List<Payload>();
             public bool Complete = true;
             public bool HasEmbeddedImages;
+            public bool ExtractionFailed;
+            public bool AttachmentOnly;
             public AttachmentLinkStore Links;
         }
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, Batch> Pending =
@@ -79,6 +81,63 @@ namespace CalDavSynchronizer.Implementation.Events
             private readonly string _path;
             private readonly object _gate = new object();
             private readonly Dictionary<string, List<AttachmentLink>> _events = new Dictionary<string, List<AttachmentLink>>(StringComparer.Ordinal);
+            private sealed class Retry
+            {
+                public int Failures;
+                public DateTime NextUtc;
+            }
+            private readonly Dictionary<string, Retry> _retries = new Dictionary<string, Retry>(StringComparer.Ordinal);
+            private readonly HashSet<string> _claims = new HashSet<string>(StringComparer.Ordinal);
+            public const int MaximumRetryAttempts = 3;
+            private static string RetryKey(WebResourceName id, bool outbound)
+            {
+                return (outbound ? "A:" : "B:") + EventKey(id.Id ?? id.OriginalAbsolutePath);
+            }
+            public static TimeSpan RetryDelay(int failures)
+            {
+                return TimeSpan.FromMinutes(failures == 1 ? 1 : failures == 2 ? 5 : 15);
+            }
+
+            public void BeginRun()
+            {
+                lock (_gate) _claims.Clear();
+            }
+
+            public bool ClaimRetry(WebResourceName id, bool outbound, DateTime now)
+            {
+                if (id == null) return false;
+                lock (_gate)
+                {
+                    var key = RetryKey(id, outbound);
+                    Retry retry;
+                    return _retries.TryGetValue(key, out retry) && retry.Failures <= MaximumRetryAttempts &&
+                        retry.NextUtc <= now && _claims.Add(key);
+                }
+            }
+
+            public bool TakeClaim(WebResourceName id, bool outbound)
+            {
+                if (id == null) return false;
+                lock (_gate) return _claims.Remove(RetryKey(id, outbound));
+            }
+
+            public void RecordOutcome(WebResourceName id, bool outbound, bool failed, DateTime now)
+            {
+                if (id == null) return;
+                lock (_gate)
+                {
+                    var key = RetryKey(id, outbound);
+                    if (failed)
+                    {
+                        Retry retry;
+                        var count = _retries.TryGetValue(key, out retry) ? retry.Failures + 1 : 1;
+                        _retries[key] = new Retry { Failures = Math.Min(count, MaximumRetryAttempts + 1), NextUtc = now + RetryDelay(count) };
+                    }
+                    else if (!_retries.Remove(key))
+                        return;
+                    WriteMetadata();
+                }
+            }
 
             public AttachmentLinkStore(string path)
             {
@@ -90,6 +149,16 @@ namespace CalDavSynchronizer.Implementation.Events
                     var parts = line.Split('\t');
                     if (parts.Length != 4)
                         throw new System.IO.InvalidDataException("Invalid attachment link metadata.");
+                    if (parts[0] == "retry")
+                    {
+                        int count;
+                        long ticks;
+                        if (!int.TryParse(parts[2], out count) || count < 1 || count > MaximumRetryAttempts + 1 ||
+                            !long.TryParse(parts[3], out ticks))
+                            throw new System.IO.InvalidDataException("Invalid attachment retry metadata.");
+                        _retries[parts[1]] = new Retry { Failures = count, NextUtc = new DateTime(ticks, DateTimeKind.Utc) };
+                        continue;
+                    }
                     List<AttachmentLink> links;
                     if (!_events.TryGetValue(parts[0], out links))
                         _events.Add(parts[0], links = new List<AttachmentLink>());
@@ -117,19 +186,27 @@ namespace CalDavSynchronizer.Implementation.Events
                     var key = EventKey(uid);
                     if (links.Count == 0) _events.Remove(key);
                     else _events[key] = links;
-                    if (string.IsNullOrEmpty(_path)) return;
-                    var temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                    try
-                    {
-                        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path));
-                        System.IO.File.WriteAllLines(temp, _events.SelectMany(e => e.Value.Select(l => e.Key + "\t" + Encode(l.Id) + "\t" + l.Hash + "\t" + Encode(l.Name))));
-                        if (System.IO.File.Exists(_path)) System.IO.File.Replace(temp, _path, null);
-                        else System.IO.File.Move(temp, _path);
-                    }
-                    finally
-                    {
-                        if (System.IO.File.Exists(temp)) System.IO.File.Delete(temp);
-                    }
+                    WriteMetadata();
+                }
+            }
+
+            private void WriteMetadata()
+            {
+                if (string.IsNullOrEmpty(_path)) return;
+                var temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    var directory = System.IO.Path.GetDirectoryName(_path);
+                    if (!string.IsNullOrEmpty(directory)) System.IO.Directory.CreateDirectory(directory);
+                    var lines = _events.SelectMany(e => e.Value.Select(l => e.Key + "\t" + Encode(l.Id) + "\t" + l.Hash + "\t" + Encode(l.Name)))
+                        .Concat(_retries.Select(p => "retry\t" + p.Key + "\t" + p.Value.Failures.ToString(CultureInfo.InvariantCulture) + "\t" + p.Value.NextUtc.Ticks.ToString(CultureInfo.InvariantCulture)));
+                    System.IO.File.WriteAllLines(temp, lines);
+                    if (System.IO.File.Exists(_path)) System.IO.File.Replace(temp, _path, null);
+                    else System.IO.File.Move(temp, _path);
+                }
+                finally
+                {
+                    if (System.IO.File.Exists(temp)) System.IO.File.Delete(temp);
                 }
             }
         }
@@ -247,6 +324,7 @@ namespace CalDavSynchronizer.Implementation.Events
                         catch (System.Exception ex)
                         {
                             batch.Complete = false;
+                            batch.ExtractionFailed = true;
                             logger.LogWarning("Could not extract Outlook attachment.", ex);
                         }
                         finally
@@ -260,6 +338,7 @@ namespace CalDavSynchronizer.Implementation.Events
             catch (System.Exception ex)
             {
                 batch.Complete = false;
+                batch.ExtractionFailed = true;
                 logger.LogWarning("Could not enumerate Outlook attachments.", ex);
             }
         }
@@ -268,6 +347,57 @@ namespace CalDavSynchronizer.Implementation.Events
         {
             Batch batch;
             return Pending.TryGetValue(calendar, out batch) && batch.HasEmbeddedImages;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, WebResourceName> ResourceIds =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, WebResourceName>();
+
+        public static void BindResource(IICalendar calendar, WebResourceName id)
+        {
+            if (id != null)
+            {
+                ResourceIds.Remove(calendar);
+                ResourceIds.Add(calendar, id);
+            }
+        }
+
+        public static WebResourceName ResourceId(IICalendar calendar)
+        {
+            WebResourceName id;
+            return ResourceIds.TryGetValue(calendar, out id) ? id : null;
+        }
+
+        public static void MarkAttachmentOnly(IICalendar calendar)
+        {
+            Batch batch;
+            if (Pending.TryGetValue(calendar, out batch)) batch.AttachmentOnly = true;
+        }
+
+        public static bool IsAttachmentOnly(IICalendar calendar)
+        {
+            Batch batch;
+            return Pending.TryGetValue(calendar, out batch) && batch.AttachmentOnly;
+        }
+
+        public static bool IsTransientAttachmentFailure(System.Exception exception)
+        {
+            var web = exception as WebDavClientException;
+            if (web != null)
+            {
+                int? status = (int?)web.StatusCode;
+                return status == null || status == 408 || status == 412 || status == 429 ||
+                    (status >= 500 && status <= 599 && status != 501 && status != 505);
+            }
+            return exception is CalDavSynchronizer.Implementation.WebRepositoryOverloadException ||
+                exception is System.Net.Http.HttpRequestException || exception is TaskCanceledException ||
+                exception is TimeoutException || exception is System.IO.IOException;
+        }
+
+        private static void RecordRetry(AttachmentLinkStore store, WebResourceName id, bool outbound, bool failed, IEntitySynchronizationLogger logger)
+        {
+            if (store == null || id == null) return;
+            try { store.RecordOutcome(id, outbound, failed, DateTime.UtcNow); }
+            catch (System.Exception ex) { Warn(logger, "Could not persist attachment retry status.", ex); }
         }
 
         public static bool HasPendingAttachments(IICalendar calendar)
@@ -325,6 +455,33 @@ namespace CalDavSynchronizer.Implementation.Events
             var master = calendar.Events.FirstOrDefault(e => e.RecurrenceID == null);
             if (master == null) return result;
             var links = batch.Links == null ? new List<AttachmentLink>() : batch.Links.Read(master.UID);
+            if (batch.Files.Count == 0 && links.Count == 0)
+            {
+                RecordRetry(batch.Links, result.Id, true, batch.ExtractionFailed, logger);
+                return result;
+            }
+            var retryNeeded = batch.ExtractionFailed;
+            try
+            {
+                var entities = await transport.GetEntities(new[] { result.Id });
+                var actual = entities.SingleOrDefault(e => WebResourceName.Comparer.Equals(e.Id, result.Id));
+                if (actual == null) throw new System.IO.IOException("Could not reload event attachments after calendar write.");
+                using (var reader = new System.IO.StringReader(actual.Entity))
+                {
+                    var serializer = new DDay.iCal.Serialization.iCalendar.iCalendarSerializer();
+                    var calendars = (iCalendarCollection)serializer.Deserialize(reader);
+                    var actualMaster = calendars[0].Events.FirstOrDefault(e => e.RecurrenceID == null);
+                    if (actualMaster == null || actualMaster.UID != master.UID)
+                        throw new System.IO.IOException("Calendar resource changed before attachment reconciliation.");
+                    master = actualMaster;
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Warn(logger, "Could not verify current server attachment references; attachment mutations postponed.", ex);
+                RecordRetry(batch.Links, result.Id, true, IsTransientAttachmentFailure(ex), logger);
+                return result;
+            }
             var remoteFiles = new List<RemoteFile>();
             var unresolvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var remoteComplete = true;
@@ -346,6 +503,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 {
                     unresolvedNames.Add(name);
                     remoteComplete = false;
+                    retryNeeded |= IsTransientAttachmentFailure(ex);
                     Warn(logger, "Could not verify an existing attachment; retaining it without replacement.", ex);
                 }
             }
@@ -385,7 +543,7 @@ namespace CalDavSynchronizer.Implementation.Events
                         var changed = await transport.ModifyManagedAttachment(result.Id, result.Version, "attachment-update", link.Id, local.Name, local.Mime, local.Bytes);
                         result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, changed.Version);
                         if (string.IsNullOrWhiteSpace(changed.ManagedId))
-                            throw new InvalidOperationException("Server did not return the new Cal-Managed-ID; attachment will be reconciled from server data.");
+                            throw new System.IO.IOException("Server did not return the new Cal-Managed-ID; attachment will be reconciled from server data.");
                         link.Id = changed.ManagedId;
                         link.Hash = local.Hash;
                         link.Name = local.Name;
@@ -419,7 +577,7 @@ namespace CalDavSynchronizer.Implementation.Events
                     var changed = await transport.ModifyManagedAttachment(result.Id, result.Version, "attachment-add", null, local.Name, local.Mime, local.Bytes);
                     result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, changed.Version);
                     if (string.IsNullOrWhiteSpace(changed.ManagedId))
-                        throw new InvalidOperationException("Server did not return Cal-Managed-ID; attachment will be reconciled from server data.");
+                        throw new System.IO.IOException("Server did not return Cal-Managed-ID; attachment will be reconciled from server data.");
                     links.Add(new AttachmentLink { Id = changed.ManagedId, Hash = local.Hash, Name = local.Name });
                     remoteFiles.Add(new RemoteFile { Id = changed.ManagedId, Hash = local.Hash, Name = local.Name });
                     if (batch.Links != null) batch.Links.Save(master.UID, links);
@@ -428,18 +586,26 @@ namespace CalDavSynchronizer.Implementation.Events
             }
             catch (System.Exception ex)
             {
+                retryNeeded |= IsTransientAttachmentFailure(ex);
                 Warn(logger, "Managed attachment operation failed; event retained.", ex);
-                // Never retry an ambiguous POST without first reading the server state.
-                try
+                // On a concurrent edit (412), retain the old version so normal synchronization
+                // still sees the remote change. Never blindly retry an ambiguous mutation.
+                var web = ex as WebDavClientException;
+                if (web == null || (int?)web.StatusCode != 412)
                 {
-                    var version = await transport.RefreshManagedAttachmentVersion(result.Id);
-                    result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, version);
-                }
-                catch (System.Exception refreshError)
-                {
-                    Warn(logger, "Could not refresh event version after attachment failure.", refreshError);
+                    try
+                    {
+                        var version = await transport.RefreshManagedAttachmentVersion(result.Id);
+                        result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, version);
+                    }
+                    catch (System.Exception refreshError)
+                    {
+                        retryNeeded |= IsTransientAttachmentFailure(refreshError);
+                        Warn(logger, "Could not refresh event version after attachment failure.", refreshError);
+                    }
                 }
             }
+            RecordRetry(batch.Links, result.Id, true, retryNeeded, logger);
             return result;
         }
 
@@ -536,11 +702,12 @@ namespace CalDavSynchronizer.Implementation.Events
             }
         }
 
-        public static async Task Import(IEvent source, IAppointmentItemWrapper wrapper, EventMappingConfiguration config, CalDavDataAccess transport, IEntitySynchronizationLogger logger, AttachmentLinkStore store = null)
+        public static async Task Import(IEvent source, IAppointmentItemWrapper wrapper, EventMappingConfiguration config, CalDavDataAccess transport, IEntitySynchronizationLogger logger, AttachmentLinkStore store = null, WebResourceName resourceId = null)
         {
             if (!config.MapAttachments || !config.MapRegularAttachments || transport == null)
                 return;
             var target = wrapper.Inner;
+            var retryNeeded = false;
             try
             {
                 var scratch = new iCalendar();
@@ -550,6 +717,7 @@ namespace CalDavSynchronizer.Implementation.Events
                     localBatch = new Batch { Complete = false };
                 Pending.Remove(scratch);
                 var local = localBatch.Files;
+                retryNeeded = localBatch.ExtractionFailed;
                 var links = store == null ? new List<AttachmentLink>() : store.Read(source.UID);
                 var remoteFiles = new List<RemoteFile>();
                 var remoteComplete = true;
@@ -582,6 +750,7 @@ namespace CalDavSynchronizer.Implementation.Events
                     catch (System.Exception ex)
                     {
                         remoteComplete = false;
+                        retryNeeded |= IsTransientAttachmentFailure(ex);
                         Warn(logger, "Managed attachment download failed; existing files retained.", ex);
                     }
                 }
@@ -677,8 +846,10 @@ namespace CalDavSynchronizer.Implementation.Events
             }
             catch (System.Exception ex)
             {
+                retryNeeded |= IsTransientAttachmentFailure(ex) || ex is COMException;
                 Warn(logger, "Managed attachment import/reconciliation failed; event retained.", ex);
             }
+            RecordRetry(store, resourceId, false, retryNeeded, logger);
         }
 
     }
@@ -761,7 +932,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
         public static void MarkOmitted(IEvent item, string property)
         {
-            if (!item.Properties.ContainsKey(property))
+            if (item.Properties[property] == null)
                 item.Properties.Add(new CalendarProperty(property, "TRUE"));
         }
 
@@ -771,13 +942,13 @@ namespace CalDavSynchronizer.Implementation.Events
             if (!OutgoingWrites.TryGetValue(calendar, out pending))
                 return false;
             return calendar.Events.Any(item => pending.Store.Get(item) != 0 || HasBodyMarker(item) ||
-                item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"));
+                (item.Properties["X-CDS-OMITTED-ATTENDEES"] != null));
         }
 
         public static bool HasBodyMarker(IEvent item)
         {
-            return item.Properties.ContainsKey("X-CDS-OMITTED-BODY") ||
-                item.Properties.ContainsKey("X-CDS-OMITTED-RICH-BODY");
+            return (item.Properties["X-CDS-OMITTED-BODY"] != null) ||
+                (item.Properties["X-CDS-OMITTED-RICH-BODY"] != null);
         }
 
         private void Persist(Dictionary<string, int> changes)
@@ -832,7 +1003,7 @@ namespace CalDavSynchronizer.Implementation.Events
                     {
                         item.Description = remote.Description;
                         item.Properties.Remove("X-ALT-DESC");
-                        if (remote.Properties.ContainsKey("X-ALT-DESC"))
+                        if ((remote.Properties["X-ALT-DESC"] != null))
                             item.Properties.Add(remote.Properties["X-ALT-DESC"]);
                     }
                     item.Properties.Remove("X-CDS-OMITTED-BODY");
@@ -867,7 +1038,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 var next = state;
                 if (pending.MapBody && HasBodyMarker(item))
                     next = Transition(next, OutlookBody, ServerBody, true, true);
-                if (pending.MapAttendees && item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"))
+                if (pending.MapAttendees && (item.Properties["X-CDS-OMITTED-ATTENDEES"] != null))
                     next = Transition(next, OutlookAttendees, ServerAttendees, true, true);
                 if (next != state) changes[Key(item)] = next;
             }
@@ -886,7 +1057,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 if (pending.MapBody)
                     state = Transition(state, OutlookBody, ServerBody, true, HasBodyMarker(item));
                 if (pending.MapAttendees)
-                    state = Transition(state, OutlookAttendees, ServerAttendees, true, item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"));
+                    state = Transition(state, OutlookAttendees, ServerAttendees, true, (item.Properties["X-CDS-OMITTED-ATTENDEES"] != null));
                 changes[Key(item)] = state;
             }
             pending.Store.Persist(changes);
@@ -957,6 +1128,7 @@ namespace CalDavSynchronizer.Implementation.Events
         private readonly CalDavDataAccess _managedAttachmentAccess;
         private readonly FieldMappingProtection _fieldProtection;
         private readonly ManagedEventAttachments.AttachmentLinkStore _attachmentLinks;
+        public ManagedEventAttachments.AttachmentLinkStore AttachmentLinks => _attachmentLinks;
 
         public EventEntityMapper(
             string outlookEmailAddress,
@@ -989,6 +1161,12 @@ namespace CalDavSynchronizer.Implementation.Events
 
         public async Task<IICalendar> Map1To2(IAppointmentItemWrapper sourceWrapper, IICalendar existingTargetCalender, IEntitySynchronizationLogger logger, IEventSynchronizationContext context)
         {
+            if (_configuration.MapAttachments && _attachmentLinks.TakeClaim(ManagedEventAttachments.ResourceId(existingTargetCalender), true))
+            {
+                ManagedEventAttachments.Collect(sourceWrapper.Inner, existingTargetCalender, _configuration, logger, _attachmentLinks);
+                ManagedEventAttachments.MarkAttachmentOnly(existingTargetCalender);
+                return existingTargetCalender;
+            }
             var mappingTimer = System.Diagnostics.Stopwatch.StartNew();
             var newTargetCalender = new iCalendar();
 
@@ -1207,7 +1385,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
 
             if (_configuration.MapBody && _configuration.MapRtfBodyToXAltDesc && _configuration.MaxHtmlKiB > 0 &&
-                !string.IsNullOrEmpty(source.Body) && !target.Properties.ContainsKey("X-ALT-DESC"))
+                !string.IsNullOrEmpty(source.Body) && (target.Properties["X-ALT-DESC"] == null))
                 FieldMappingProtection.MarkOmitted(target, "X-CDS-OMITTED-RICH-BODY");
 
             target.Priority = CommonEntityMapper.MapPriority1To2(source.Importance);
@@ -2603,6 +2781,13 @@ namespace CalDavSynchronizer.Implementation.Events
                 return await Map2To1(sourceCalendar, target, logger, context);
             }
 
+            var resourceId = ManagedEventAttachments.ResourceId(sourceCalendar);
+            if (_configuration.MapAttachments && _attachmentLinks.TakeClaim(resourceId, false))
+            {
+                await ManagedEventAttachments.Import(sourceMasterEvent, target, _configuration, _managedAttachmentAccess, logger, _attachmentLinks, resourceId);
+                return target;
+            }
+
             // Map UID to GlobalAppointmentID for new meetings to avoid double events from Mail invites
             // only for the master Appointment and only for Outlook >= 2013
             if (target.Inner.EntryID == null && sourceMasterEvent.Organizer != null &&
@@ -2628,7 +2813,7 @@ namespace CalDavSynchronizer.Implementation.Events
 
             var mapped = Map2To1(sourceMasterEvent, sourceExceptionEvents, target, false, logger, context);
             if (_configuration.MapAttachments)
-                await ManagedEventAttachments.Import(sourceMasterEvent, mapped, _configuration, _managedAttachmentAccess, logger, _attachmentLinks);
+                await ManagedEventAttachments.Import(sourceMasterEvent, mapped, _configuration, _managedAttachmentAccess, logger, _attachmentLinks, resourceId);
             _fieldProtection.PrepareIncoming(sourceCalendar, mapped);
             return mapped;
         }
@@ -2841,7 +3026,7 @@ namespace CalDavSynchronizer.Implementation.Events
             targetWrapper.Inner.Importance = CommonEntityMapper.MapPriority2To1(source.Priority);
 
             var outlookAttendeesProtected = (fieldState & FieldMappingProtection.OutlookAttendees) != 0 ||
-                source.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES");
+                (source.Properties["X-CDS-OMITTED-ATTENDEES"] != null);
             var serverAttendeesProtected = (fieldState & FieldMappingProtection.ServerAttendees) != 0;
             bool mapIncomingAttendees = false;
             if (_configuration.MapAttendees)
@@ -3005,7 +3190,7 @@ namespace CalDavSynchronizer.Implementation.Events
         private bool RemoteBodyExceedsLimit(IEvent source)
         {
             return ExceedsKiB(source.Description, _configuration.MaxBodyKiB) ||
-                (source.Properties.ContainsKey("X-ALT-DESC") &&
+                ((source.Properties["X-ALT-DESC"] != null) &&
                  ExceedsKiB(Convert.ToString(source.Properties["X-ALT-DESC"].Value), _configuration.MaxHtmlKiB));
         }
 
@@ -3021,7 +3206,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 {
                     return SetRTFBody(source.Description, target, logger);
                 }
-                else if (_configuration.MapXAltDescToRtfBody && source.Properties.ContainsKey("X-ALT-DESC"))
+                else if (_configuration.MapXAltDescToRtfBody && (source.Properties["X-ALT-DESC"] != null))
                 {
                     var xAltDesc = source.Properties["X-ALT-DESC"];
                     if (xAltDesc.Parameters.ContainsKey("FMTTYPE") && xAltDesc.Parameters.Get("FMTTYPE").ToLowerInvariant() == "text/html" && xAltDesc.Value != null)

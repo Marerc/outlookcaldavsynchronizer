@@ -217,7 +217,50 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
             Assert.That(item.Summary, Is.EqualTo("meeting"));
             Assert.That(item.Location, Is.EqualTo("Room 1"));
             Assert.That(item.Start.Value, Is.EqualTo(start));
-            Assert.That(item.Properties.ContainsKey("X-ALT-DESC"), Is.False);
+            Assert.That((item.Properties["X-ALT-DESC"] != null), Is.False);
+            Assert.That(FieldMappingProtection.HasBodyMarker(item), Is.True);
+        }
+
+        [Test]
+        public void AttachmentRetryStateSurvivesRestartAndIsBounded()
+        {
+            var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var path = System.IO.Path.Combine(directory, "attachments.state");
+            var id = new WebResourceName("/calendar/test.ics");
+            var now = new DateTime(2026, 12, 17, 0, 0, 0, DateTimeKind.Utc);
+            try
+            {
+                var store = new ManagedEventAttachments.AttachmentLinkStore(path);
+                store.RecordOutcome(id, true, true, now);
+                store = new ManagedEventAttachments.AttachmentLinkStore(path);
+                Assert.That(store.ClaimRetry(id, true, now), Is.False);
+                Assert.That(store.ClaimRetry(id, false, now.AddMinutes(1)), Is.False);
+                Assert.That(store.ClaimRetry(id, true, now.AddMinutes(1)), Is.True);
+                Assert.That(store.ClaimRetry(id, true, now.AddMinutes(1)), Is.False);
+                Assert.That(store.TakeClaim(id, true), Is.True);
+                store.RecordOutcome(id, true, true, now.AddMinutes(1));
+                store.RecordOutcome(id, true, true, now.AddMinutes(6));
+                store.RecordOutcome(id, true, true, now.AddMinutes(21));
+                store.BeginRun();
+                Assert.That(store.ClaimRetry(id, true, now.AddDays(1)), Is.False);
+                store.RecordOutcome(id, true, false, now.AddDays(1));
+                store.RecordOutcome(id, true, true, now.AddDays(1));
+                Assert.That(store.ClaimRetry(id, true, now.AddDays(1).AddMinutes(1)), Is.True);
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(directory)) System.IO.Directory.Delete(directory, true);
+            }
+        }
+
+        [Test]
+        public void RemovedIcsPropertyCannotKeepProtectionActive()
+        {
+            var item = new DDay.iCal.Event();
+            FieldMappingProtection.MarkOmitted(item, "X-CDS-OMITTED-BODY");
+            item.Properties.Remove("X-CDS-OMITTED-BODY");
+            Assert.That(FieldMappingProtection.HasBodyMarker(item), Is.False);
+            FieldMappingProtection.MarkOmitted(item, "X-CDS-OMITTED-BODY");
             Assert.That(FieldMappingProtection.HasBodyMarker(item), Is.True);
         }
 
