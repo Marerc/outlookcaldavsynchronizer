@@ -76,6 +76,25 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
         }
 
         [Test]
+        public void AttachmentLimitsRespectByteAndCountBoundaries()
+        {
+            var config = new EventMappingConfiguration { MaxAttachmentKiB = 1, MaxTotalAttachmentKiB = 2, MaxAttachmentCount = 2 };
+            Assert.That(ManagedEventAttachments.FitsLimits(1024, 1024, 1, config), Is.True);
+            Assert.That(ManagedEventAttachments.FitsLimits(1025, 0, 0, config), Is.False);
+            Assert.That(ManagedEventAttachments.FitsLimits(1024, 1025, 0, config), Is.False);
+            Assert.That(ManagedEventAttachments.FitsLimits(1, 0, 2, config), Is.False);
+            Assert.That(new EventMappingConfiguration().MapAttachments, Is.False);
+        }
+
+        [TestCase("cid", false, "image/jpeg", true)]
+        [TestCase(null, false, "image/jpeg", false)]
+        [TestCase("cid", true, "application/pdf", false)]
+        public void EmbeddedImageClassification(string cid, bool hidden, string mime, bool expected)
+        {
+            Assert.That(ManagedEventAttachments.IsEmbedded(cid, hidden, mime), Is.EqualTo(expected));
+        }
+
+        [Test]
         public void ExistingConfigurationDefaultsToDisabled()
         {
             var serializer = new System.Xml.Serialization.XmlSerializer(typeof(EventMappingConfiguration));

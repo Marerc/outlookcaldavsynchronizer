@@ -34,6 +34,19 @@
                 <CheckBox IsChecked="{Binding UseGlobalAppointmentId}" ToolTip="{g:Localize Use Outlook GlobalAppointmendID instead of random Guid for UID attribute in new CalDAV events. \&#x0a; Can avoid duplicate events from invitations.}"><g:Localize>Use GlobalAppointmentID for UID attribute</g:Localize></CheckBox>
         </StackPanel>
       </GroupBox>
+    <GroupBox Header="Attachment mapping">
+      <StackPanel>
+        <CheckBox IsChecked="{Binding MapAttachments}">Map attachments</CheckBox>
+        <StackPanel Margin="20,0,0,0" IsEnabled="{Binding MapAttachments}">
+          <CheckBox IsChecked="{Binding MapEmbeddedImages}">Map embedded images</CheckBox>
+          <CheckBox IsChecked="{Binding MapRegularAttachments}">Map regular attachments</CheckBox>
+          <DockPanel><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxAttachmentKiB, ValidatesOnExceptions=True}"/><TextBlock TextWrapping="Wrap">Maximum attachment size (KiB)</TextBlock></DockPanel>
+          <DockPanel><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxTotalAttachmentKiB, ValidatesOnExceptions=True}"/><TextBlock TextWrapping="Wrap">Maximum total attachment size (KiB)</TextBlock></DockPanel>
+          <DockPanel><TextBox DockPanel.Dock="Right" Width="100" Text="{Binding MaxAttachmentCount, ValidatesOnExceptions=True}"/><TextBlock TextWrapping="Wrap">Maximum attachment count</TextBlock></DockPanel>
+          <TextBlock TextWrapping="Wrap">Zero disables a limit. Attachment failures are warnings; the event itself is synchronized independently.</TextBlock>
+        </StackPanel>
+      </StackPanel>
+    </GroupBox>
     <GroupBox Header="{g:Localize Timezone Settings}">
         <StackPanel>
                 <CheckBox IsChecked="{Binding CreateEventsInUtc}" ToolTip="{g:Localize Use UTC instead of Outlook appointment timezone for creating events on CalDAV server. \&#x0a;Not recommended for general use \&#x0a;because recurrence exceptions over DST changes can not be mapped and \&#x0a;appointments with different start and end timezones can not be represented.}"><g:Localize>Create events on server in UTC</g:Localize></CheckBox>

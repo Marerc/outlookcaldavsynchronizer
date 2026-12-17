@@ -27,6 +27,7 @@ using CalDavSynchronizer.DataAccess;
 using CalDavSynchronizer.DDayICalWorkaround;
 using CalDavSynchronizer.Diagnostics;
 using CalDavSynchronizer.Implementation.TimeRangeFiltering;
+using CalDavSynchronizer.Implementation.Events;
 using CalDavSynchronizer.Utilities;
 using DDay.iCal;
 using DDay.iCal.Serialization;
@@ -229,7 +230,8 @@ namespace CalDavSynchronizer.Implementation
                 var updatedEntity = await entityModifier(entityToUpdate);
                 try
                 {
-                    return await _calDavDataAccess.TryUpdateEntity(entityId, entityVersion, SerializeCalendar(updatedEntity));
+                    var result = await WriteWithSizeRetry(updatedEntity, payload => _calDavDataAccess.TryUpdateEntity(entityId, entityVersion, payload));
+                    return await ManagedEventAttachments.Upload(_calDavDataAccess, updatedEntity, result, logger);
                 }
                 catch (WebDavClientException ex)
                 {
@@ -265,10 +267,28 @@ namespace CalDavSynchronizer.Implementation
                 var uid = newCalendar.Events.Count > 0 ? newCalendar.Events[0].UID : newCalendar.Todos[0].UID;
                 const int maximumNameLength = 255;
                 var name = uid.Length <= maximumNameLength ? uid : Guid.NewGuid().ToString();
-                return await _calDavDataAccess.CreateEntity(SerializeCalendar(newCalendar), name);
+                var result = await WriteWithSizeRetry(newCalendar, payload => _calDavDataAccess.CreateEntity(payload, name));
+                return await ManagedEventAttachments.Upload(_calDavDataAccess, newCalendar, result, null);
             }
         }
 
+
+        private async Task<EntityVersion<WebResourceName, string>> WriteWithSizeRetry(IICalendar calendar, Func<string, Task<EntityVersion<WebResourceName, string>>> write)
+        {
+            var payload = SerializeCalendar(calendar);
+            try
+            {
+                return await write(payload);
+            }
+            catch (WebDavClientException ex) when ((int)ex.StatusCode == 507 && _entityType == CalDavRepository.EntityType.Event && _maxEventKiB > 0)
+            {
+                var reduced = ReduceEventPayload(calendar, _calendarSerializer, Math.Max(1024L, System.Text.Encoding.UTF8.GetByteCount(payload) / 2L));
+                if (System.Text.Encoding.UTF8.GetByteCount(reduced) >= System.Text.Encoding.UTF8.GetByteCount(payload))
+                    throw;
+                s_logger.Warn("Retrying oversized calendar once with a smaller optional payload after HTTP 507.");
+                return await write(reduced);
+            }
+        }
 
         private string SerializeCalendar(IICalendar calendar)
         {

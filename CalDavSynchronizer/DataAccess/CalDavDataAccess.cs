@@ -42,6 +42,17 @@ namespace CalDavSynchronizer.DataAccess
         {
         }
 
+        public async Task<string> AddManagedAttachment(WebResourceName id, string etag, string fileName, string mimeType, byte[] data)
+        {
+            var client = _webDavClient as CalDavSynchronizer.DataAccess.HttpClientBasedClient.WebDavClient;
+            if (client == null)
+                throw new NotSupportedException("Managed attachments are not supported by this transport.");
+            var eventUri = new Uri(_serverUrl, id.OriginalAbsolutePath);
+            var builder = new UriBuilder(eventUri) { Query = "action=attachment-add" };
+            var result = await client.PostManagedAttachment(builder.Uri, etag, fileName, mimeType, data);
+            return result ?? await GetEtag(eventUri);
+        }
+
         public Task<bool> IsCalendarAccessSupported()
         {
             return HasOption("calendar-access");

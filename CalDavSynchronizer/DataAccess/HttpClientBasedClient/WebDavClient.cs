@@ -106,6 +106,27 @@ namespace CalDavSynchronizer.DataAccess.HttpClientBasedClient
             }
         }
 
+        public async Task<string> PostManagedAttachment(Uri url, string etag, string fileName, string mimeType, byte[] data)
+        {
+            if (_httpClient == null)
+                _httpClient = await _httpClientFactory();
+            using (var request = new HttpRequestMessage(HttpMethod.Post, url))
+            {
+                request.Headers.UserAgent.Add(_productInfo);
+                if (!string.IsNullOrEmpty(etag))
+                    request.Headers.TryAddWithoutValidation("If-Match", _sendEtagsWithoutQuote ? etag.Trim('"') : etag);
+                request.Content = new ByteArrayContent(data);
+                MediaTypeHeaderValue contentType;
+                request.Content.Headers.ContentType = MediaTypeHeaderValue.TryParse(mimeType, out contentType) ? contentType : new MediaTypeHeaderValue("application/octet-stream");
+                request.Content.Headers.ContentDisposition = new ContentDispositionHeaderValue("attachment") { FileNameStar = fileName };
+                using (var response = await _httpClient.SendAsync(request))
+                {
+                    await EnsureSuccessStatusCode(response);
+                    return response.Headers.ETag == null ? null : response.Headers.ETag.ToString();
+                }
+            }
+        }
+
         private async Task<Tuple<HttpResponseHeaders, HttpResponseMessage, Uri>> ExecuteWebDavRequest(
             Uri url,
             string httpMethod,

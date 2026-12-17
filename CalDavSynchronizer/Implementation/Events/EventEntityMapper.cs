@@ -44,6 +44,147 @@ using System.Net.Mail;
 
 namespace CalDavSynchronizer.Implementation.Events
 {
+    // Transient binary sidecar; payload bytes are never stored in the calendar or logs.
+    public static class ManagedEventAttachments
+    {
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, List<Payload>> Pending =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, List<Payload>>();
+        private static readonly ILog Log = LogManager.GetLogger(typeof(ManagedEventAttachments));
+        private sealed class Payload
+        {
+            public string Name;
+            public string Mime;
+            public byte[] Bytes;
+        }
+
+        public static bool FitsLimits(long size, long total, int count, EventMappingConfiguration config)
+        {
+            return size >= 0 && (config.MaxAttachmentKiB <= 0 || size <= (long)config.MaxAttachmentKiB * 1024)
+                && (config.MaxTotalAttachmentKiB <= 0 || total + size <= (long)config.MaxTotalAttachmentKiB * 1024)
+                && (config.MaxAttachmentCount <= 0 || count < config.MaxAttachmentCount);
+        }
+
+        public static bool IsEmbedded(string cid, bool hidden, string mime)
+        {
+            return (!string.IsNullOrWhiteSpace(cid) || hidden) && (mime ?? "").StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void PreserveReferences(IEvent existing, IEvent target)
+        {
+            if (existing == null)
+                return;
+            foreach (var property in existing.Properties.Where(p => string.Equals(p.Name, "ATTACH", StringComparison.OrdinalIgnoreCase)).ToArray())
+                target.Properties.Add(property);
+        }
+
+        private static string ReadString(Attachment attachment, string tag)
+        {
+            try
+            {
+                using (var accessor = GenericComObjectWrapper.Create(attachment.PropertyAccessor))
+                    return Convert.ToString(accessor.Inner.GetProperty("http://schemas.microsoft.com/mapi/proptag/" + tag));
+            }
+            catch (COMException) { return null; }
+        }
+
+        public static void Collect(AppointmentItem source, IICalendar calendar, EventMappingConfiguration config, IEntitySynchronizationLogger logger)
+        {
+            var files = Pending.GetOrCreateValue(calendar);
+            long total = 0;
+            try
+            {
+                using (var attachments = GenericComObjectWrapper.Create(source.Attachments))
+                {
+                    for (int index = 1; index <= attachments.Inner.Count; index++)
+                    {
+                        string temporaryDirectory = null;
+                        try
+                        {
+                            using (var wrapper = GenericComObjectWrapper.Create(attachments.Inner[index]))
+                            {
+                                var attachment = wrapper.Inner;
+                                var mime = ReadString(attachment, "0x370E001F");
+                                var cid = ReadString(attachment, "0x3712001F");
+                                var embedded = IsEmbedded(cid, false, mime);
+                                if (embedded ? !config.MapEmbeddedImages : !config.MapRegularAttachments)
+                                    continue;
+                                if (!FitsLimits(attachment.Size, total, files.Count, config))
+                                {
+                                    logger.LogWarning("Attachment excluded by size/count condition.");
+                                    continue;
+                                }
+                                var name = System.IO.Path.GetFileName(attachment.FileName);
+                                if (string.IsNullOrWhiteSpace(name))
+                                    name = "attachment.bin";
+                                // Restrict the local temporary file to a generated name.
+                                temporaryDirectory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+                                System.IO.Directory.CreateDirectory(temporaryDirectory);
+                                var path = System.IO.Path.Combine(temporaryDirectory, "payload");
+                                attachment.SaveAsFile(path);
+                                var size = new System.IO.FileInfo(path).Length;
+                                if (!FitsLimits(size, total, files.Count, config))
+                                    continue;
+                                var bytes = System.IO.File.ReadAllBytes(path);
+                                files.Add(new Payload { Name = name, Mime = mime, Bytes = bytes });
+                                total += bytes.LongLength;
+                            }
+                        }
+                        catch (System.Exception ex)
+                        {
+                            logger.LogWarning("Could not extract Outlook attachment.", ex);
+                        }
+                        finally
+                        {
+                            if (temporaryDirectory != null)
+                                try { System.IO.Directory.Delete(temporaryDirectory, true); } catch (System.Exception) { }
+                        }
+                    }
+                }
+            }
+            catch (System.Exception ex)
+            {
+                logger.LogWarning("Could not enumerate Outlook attachments.", ex);
+            }
+        }
+
+        public static async Task<GenSync.EntityVersion<WebResourceName, string>> Upload(ICalDavDataAccess access, IICalendar calendar, GenSync.EntityVersion<WebResourceName, string> result, IEntitySynchronizationLogger logger)
+        {
+            List<Payload> files;
+            if (result == null || !Pending.TryGetValue(calendar, out files))
+                return result;
+            Pending.Remove(calendar);
+            var transport = access as CalDavDataAccess;
+            if (transport == null)
+            {
+                if (files.Count > 0) Log.Warn("Managed attachment transport unavailable.");
+                return result;
+            }
+            // Conservative duplicate prevention: do not re-upload into an event already containing attachments.
+            // Full managed-ID reconciliation is a separate operation; never delete unknown remote files.
+            if (calendar.Events.Any(e => e.Properties.Any(p => string.Equals(p.Name, "ATTACH", StringComparison.OrdinalIgnoreCase))))
+            {
+                if (files.Count > 0) Log.Warn("Existing remote attachments retained; upload reconciliation not available.");
+                return result;
+            }
+            foreach (var file in files)
+            {
+                try
+                {
+                    var etag = await transport.AddManagedAttachment(result.Id, result.Version, file.Name, file.Mime, file.Bytes);
+                    result = new GenSync.EntityVersion<WebResourceName, string>(result.Id, etag);
+                }
+                catch (System.Exception ex)
+                {
+                    Log.Warn("Managed attachment upload failed; event retained.", ex);
+                    if (logger != null) logger.LogWarning("Managed attachment upload failed; event retained.", ex);
+                    // An ambiguous HTTP failure may have committed server-side; avoid additional writes with a stale ETag.
+                    break;
+                }
+            }
+            return result;
+        }
+    }
+
     public class EventEntityMapper : IEntityMapper<IAppointmentItemWrapper, IICalendar, IEventSynchronizationContext>
     {
         private static readonly ILog s_logger = LogManager.GetLogger(MethodInfo.GetCurrentMethod().DeclaringType);
@@ -197,6 +338,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 newTargetEvent.UID = sourceWrapper.Inner.GlobalAppointmentID;
 
             newTargetCalender.Events.Add(newTargetEvent);
+            ManagedEventAttachments.PreserveReferences(existingTargetEvent, newTargetEvent);
 
             await Map1To2(sourceWrapper.Inner, newTargetEvent, false, startIcalTimeZone, endIcalTimeZone, logger, context);
 
@@ -207,6 +349,8 @@ namespace CalDavSynchronizer.Implementation.Events
                 newTargetCalender.Events[i].Sequence = newSequenceNumber;
             }
 
+            if (_configuration.MapAttachments)
+                ManagedEventAttachments.Collect(sourceWrapper.Inner, newTargetCalender, _configuration, logger);
             if (_configuration.LogMappingPerformance)
                 s_logger.InfoFormat("Outbound event mapping: {0} ms, components={1}", mappingTimer.ElapsedMilliseconds, newTargetCalender.Events.Count);
             return newTargetCalender;

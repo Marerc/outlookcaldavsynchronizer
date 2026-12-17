@@ -30,6 +30,12 @@ namespace CalDavSynchronizer.Contracts
         public bool MapClassPublicToSensitivityPrivate { get; set; }
         public bool MapSensitivityPublicToDefault { get; set; }
         public bool MapAttendees { get; set; }
+        public bool MapAttachments { get; set; } = false;
+        public bool MapEmbeddedImages { get; set; } = true;
+        public bool MapRegularAttachments { get; set; } = true;
+        public int MaxAttachmentKiB { get; set; } = 5120;
+        public int MaxTotalAttachmentKiB { get; set; } = 20480;
+        public int MaxAttachmentCount { get; set; } = 10;
         public int MaxRecipientCount { get; set; } = 0;
         public int MaxBodyKiB { get; set; } = 0;
         public int MaxHtmlKiB { get; set; } = 0;

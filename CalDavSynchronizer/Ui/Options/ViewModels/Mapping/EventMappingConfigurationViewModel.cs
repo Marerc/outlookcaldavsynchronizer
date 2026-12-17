@@ -78,6 +78,12 @@ namespace CalDavSynchronizer.Ui.Options.ViewModels.Mapping
             RegisterPropertyChangePropagation(_model, nameof(_model.InvertEventCategoryFilter), nameof(InvertEventCategoryFilter));
             RegisterPropertyChangePropagation(_model, nameof(_model.MapAttendees), nameof(MapAttendees));
             RegisterPropertyChangePropagation(_model, nameof(_model.MapAttendees), nameof(MapAttendees));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MapAttachments), nameof(MapAttachments));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MapEmbeddedImages), nameof(MapEmbeddedImages));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MapRegularAttachments), nameof(MapRegularAttachments));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MaxAttachmentKiB), nameof(MaxAttachmentKiB));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MaxTotalAttachmentKiB), nameof(MaxTotalAttachmentKiB));
+            RegisterPropertyChangePropagation(_model, nameof(_model.MaxAttachmentCount), nameof(MaxAttachmentCount));
             RegisterPropertyChangePropagation(_model, nameof(_model.MaxRecipientCount), nameof(MaxRecipientCount));
             RegisterPropertyChangePropagation(_model, nameof(_model.MaxBodyKiB), nameof(MaxBodyKiB));
             RegisterPropertyChangePropagation(_model, nameof(_model.MaxHtmlKiB), nameof(MaxHtmlKiB));
@@ -230,6 +236,42 @@ namespace CalDavSynchronizer.Ui.Options.ViewModels.Mapping
         {
             get { return _model.MapAttendees; }
             set { _model.MapAttendees = value; }
+        }
+
+        public bool MapAttachments
+        {
+            get { return _model.MapAttachments; }
+            set { _model.MapAttachments = value; }
+        }
+
+        public bool MapEmbeddedImages
+        {
+            get { return _model.MapEmbeddedImages; }
+            set { _model.MapEmbeddedImages = value; }
+        }
+
+        public bool MapRegularAttachments
+        {
+            get { return _model.MapRegularAttachments; }
+            set { _model.MapRegularAttachments = value; }
+        }
+
+        public int MaxAttachmentKiB
+        {
+            get { return _model.MaxAttachmentKiB; }
+            set { _model.MaxAttachmentKiB = value; }
+        }
+
+        public int MaxTotalAttachmentKiB
+        {
+            get { return _model.MaxTotalAttachmentKiB; }
+            set { _model.MaxTotalAttachmentKiB = value; }
+        }
+
+        public int MaxAttachmentCount
+        {
+            get { return _model.MaxAttachmentCount; }
+            set { _model.MaxAttachmentCount = value; }
         }
 
         public int MaxRecipientCount
