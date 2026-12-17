@@ -113,9 +113,10 @@ namespace CalDavSynchronizer.DataAccess.HttpClientBasedClient
             if (_httpClient == null)
                 _httpClient = await _httpClientFactory();
             using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+            using (var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30)))
             {
                 request.Headers.UserAgent.Add(_productInfo);
-                using (var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead))
+                using (var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token))
                 {
                     await EnsureSuccessStatusCode(response);
                     if (response.Content.Headers.ContentLength > maxBytes)
@@ -125,7 +126,7 @@ namespace CalDavSynchronizer.DataAccess.HttpClientBasedClient
                     {
                         var chunk = new byte[8192];
                         int count;
-                        while ((count = await stream.ReadAsync(chunk, 0, chunk.Length)) > 0)
+                        while ((count = await stream.ReadAsync(chunk, 0, chunk.Length, timeout.Token)) > 0)
                         {
                             if (buffer.Length + count > maxBytes)
                                 throw new InvalidOperationException("Managed attachment exceeds the configured size limit.");

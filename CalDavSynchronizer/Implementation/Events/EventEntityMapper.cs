@@ -51,6 +51,7 @@ namespace CalDavSynchronizer.Implementation.Events
         {
             public readonly List<Payload> Files = new List<Payload>();
             public bool Complete = true;
+            public bool HasEmbeddedImages;
             public AttachmentLinkStore Links;
         }
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, Batch> Pending =
@@ -211,6 +212,7 @@ namespace CalDavSynchronizer.Implementation.Events
                                 }
                                 catch (COMException) { }
                                 var embedded = IsEmbedded(cid, hidden, mime);
+                                if (embedded) batch.HasEmbeddedImages = true;
                                 if (embedded ? !config.MapEmbeddedImages : !config.MapRegularAttachments)
                                 {
                                     batch.Complete = false;
@@ -260,6 +262,18 @@ namespace CalDavSynchronizer.Implementation.Events
                 batch.Complete = false;
                 logger.LogWarning("Could not enumerate Outlook attachments.", ex);
             }
+        }
+
+        public static bool HasEmbeddedImages(IICalendar calendar)
+        {
+            Batch batch;
+            return Pending.TryGetValue(calendar, out batch) && batch.HasEmbeddedImages;
+        }
+
+        public static bool HasPendingAttachments(IICalendar calendar)
+        {
+            Batch batch;
+            return Pending.TryGetValue(calendar, out batch);
         }
 
         public static string HashBytes(byte[] bytes)
@@ -745,6 +759,21 @@ namespace CalDavSynchronizer.Implementation.Events
             return lossy ? oldState | source : oldState & ~source;
         }
 
+        public static void MarkOmitted(IEvent item, string property)
+        {
+            if (!item.Properties.ContainsKey(property))
+                item.Properties.Add(new CalendarProperty(property, "TRUE"));
+        }
+
+        public static bool HasProtectedFields(IICalendar calendar)
+        {
+            Outgoing pending;
+            if (!OutgoingWrites.TryGetValue(calendar, out pending))
+                return false;
+            return calendar.Events.Any(item => pending.Store.Get(item) != 0 || HasBodyMarker(item) ||
+                item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"));
+        }
+
         public static bool HasBodyMarker(IEvent item)
         {
             return item.Properties.ContainsKey("X-CDS-OMITTED-BODY") ||
@@ -1072,9 +1101,16 @@ namespace CalDavSynchronizer.Implementation.Events
                     component.RecurrenceID != null && e.RecurrenceID.Value == component.RecurrenceID.Value);
                 ManagedEventAttachments.PreserveReferences(previous, component);
             }
-            _fieldProtection.PrepareOutbound(newTargetCalender, existingTargetCalender, _configuration);
+
             if (_configuration.MapAttachments)
+            {
                 ManagedEventAttachments.Collect(sourceWrapper.Inner, newTargetCalender, _configuration, logger, _attachmentLinks);
+                // Transporting a CID image as a regular attachment does not round-trip
+                // its placement in Outlook's RTF body. Preserve the original rich body.
+                if (_configuration.MapBody && ManagedEventAttachments.HasEmbeddedImages(newTargetCalender))
+                    FieldMappingProtection.MarkOmitted(newTargetEvent, "X-CDS-OMITTED-RICH-BODY");
+            }
+            _fieldProtection.PrepareOutbound(newTargetCalender, existingTargetCalender, _configuration);
             if (_configuration.LogMappingPerformance)
                 s_logger.InfoFormat("Outbound event mapping: {0} ms, components={1}", mappingTimer.ElapsedMilliseconds, newTargetCalender.Events.Count);
             return newTargetCalender;
@@ -1169,8 +1205,10 @@ namespace CalDavSynchronizer.Implementation.Events
                 }
             }
 
-            if (_configuration.MapBody && _configuration.MapRtfBodyToXAltDesc && _configuration.MaxHtmlKiB > 0 && !target.Properties.ContainsKey("X-ALT-DESC"))
-                target.Properties.Add(new CalendarProperty("X-CDS-OMITTED-RICH-BODY", "TRUE"));
+
+            if (_configuration.MapBody && _configuration.MapRtfBodyToXAltDesc && _configuration.MaxHtmlKiB > 0 &&
+                !string.IsNullOrEmpty(source.Body) && !target.Properties.ContainsKey("X-ALT-DESC"))
+                FieldMappingProtection.MarkOmitted(target, "X-CDS-OMITTED-RICH-BODY");
 
             target.Priority = CommonEntityMapper.MapPriority1To2(source.Importance);
 
@@ -2790,8 +2828,11 @@ namespace CalDavSynchronizer.Implementation.Events
                 }
                 else
                 {
-                    MapBody2To1(source, targetWrapper.Inner, logger);
-                    fieldState &= ~FieldMappingProtection.ServerBody;
+
+                    if (MapBody2To1(source, targetWrapper.Inner, logger))
+                        fieldState &= ~FieldMappingProtection.ServerBody;
+                    else if (_configuration.MaxHtmlKiB > 0 || serverBodyProtected)
+                        fieldState |= FieldMappingProtection.ServerBody;
                 }
             }
             else if (!outlookBodyProtected && !serverBodyProtected)
@@ -2968,7 +3009,7 @@ namespace CalDavSynchronizer.Implementation.Events
                  ExceedsKiB(Convert.ToString(source.Properties["X-ALT-DESC"].Value), _configuration.MaxHtmlKiB));
         }
 
-        private void MapBody2To1(IEvent source, AppointmentItem target, IEntitySynchronizationLogger logger)
+        private bool MapBody2To1(IEvent source, AppointmentItem target, IEntitySynchronizationLogger logger)
         {
             if (_configuration.MapBody)
             {
@@ -2978,14 +3019,14 @@ namespace CalDavSynchronizer.Implementation.Events
                 var htmlRegex = new Regex(@"<\s*([^ >]+)[^>]*>.*?<\s*/\s*\1\s*>", RegexOptions.IgnoreCase);
                 if (!string.IsNullOrEmpty(source.Description) && htmlRegex.IsMatch(source.Description))
                 {
-                    SetRTFBody(source.Description, target, logger);
+                    return SetRTFBody(source.Description, target, logger);
                 }
                 else if (_configuration.MapXAltDescToRtfBody && source.Properties.ContainsKey("X-ALT-DESC"))
                 {
                     var xAltDesc = source.Properties["X-ALT-DESC"];
                     if (xAltDesc.Parameters.ContainsKey("FMTTYPE") && xAltDesc.Parameters.Get("FMTTYPE").ToLowerInvariant() == "text/html" && xAltDesc.Value != null)
                     {
-                        SetRTFBody(xAltDesc.Value.ToString(), target, logger);
+                        return SetRTFBody(xAltDesc.Value.ToString(), target, logger);
                     }
                 }
             }
@@ -2993,19 +3034,22 @@ namespace CalDavSynchronizer.Implementation.Events
             {
                 target.Body = string.Empty;
             }
+            return true;
         }
 
-        private void SetRTFBody(string sourceHtml, AppointmentItem target, IEntitySynchronizationLogger logger)
+        private bool SetRTFBody(string sourceHtml, AppointmentItem target, IEntitySynchronizationLogger logger)
         {
             try
             {
                 var rtfBodyString = _documentConverter.ConvertHtmlToRtf(sourceHtml);
                 target.RTFBody = System.Text.Encoding.Default.GetBytes(rtfBodyString);
+                return true;
             }
             catch (System.Exception ex)
             {
                 s_logger.Warn("Can't convert description from html to RTF.", ex);
                 logger.LogWarning("Can't convert description from html to RTF.", ex);
+                return false;
             }
         }
 

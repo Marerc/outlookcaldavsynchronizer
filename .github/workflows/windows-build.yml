@@ -37,6 +37,7 @@ jobs:
           msbuild CalDavSynchronizer.UnitTest/CalDavSynchronizer.UnitTests.csproj /restore /m /p:Configuration=Release /p:SignManifests=true /p:ManifestCertificateThumbprint=$env:MANIFEST_THUMBPRINT /p:ManifestTimestampUrl= /p:VisualStudioVersion=17.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run unit tests
+        id: unit-tests
         shell: pwsh
         run: |
           $testAssembly = Join-Path $env:GITHUB_WORKSPACE 'CalDavSynchronizer.UnitTest\bin\Release\CalDavSynchronizer.UnitTest.dll'
@@ -67,7 +68,7 @@ jobs:
             installer-extract.log
           if-no-files-found: warn
       - name: Compare failing tests against unmodified upstream
-        if: failure()
+        if: failure() && steps.unit-tests.outcome == 'failure'
         shell: pwsh
         run: |
           $baseline = Join-Path $env:RUNNER_TEMP 'upstream-baseline'

@@ -151,6 +151,76 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
             }
         }
 
+        [TestCase(429, "etag", 0, true)]
+        [TestCase(429, "etag", 2, true)]
+        [TestCase(429, "etag", 3, false)]
+        [TestCase(429, null, 0, false)]
+        [TestCase(403, "etag", 0, false)]
+        [TestCase(507, "etag", 0, false)]
+        public void AttachmentRetryRequiresExplicitRateLimitAndConditionalVersion(int status, string etag, int seconds, bool expected)
+        {
+            Assert.That(CalDavDataAccess.CanRetryManagedAttachmentPost(status, etag, TimeSpan.FromSeconds(seconds)), Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void LossyFieldProtectionSurvivesReloadAndClearsOnlyAfterFullWrite()
+        {
+            var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var path = System.IO.Path.Combine(directory, "fields.state");
+            var config = new EventMappingConfiguration { MapBody = true };
+            try
+            {
+                var oldCalendar = new DDay.iCal.iCalendar();
+                var reduced = new DDay.iCal.iCalendar();
+                var reducedEvent = new DDay.iCal.Event { UID = "field-test", Description = "short" };
+                reduced.Events.Add(reducedEvent);
+                FieldMappingProtection.MarkOmitted(reducedEvent, "X-CDS-OMITTED-BODY");
+                var store = new FieldMappingProtection(path);
+                store.PrepareOutbound(reduced, oldCalendar, config);
+                FieldMappingProtection.ProtectBeforeOutbound(reduced);
+                FieldMappingProtection.CommitOutbound(reduced);
+                var reopened = new FieldMappingProtection(path);
+                Assert.That(reopened.Get(reducedEvent), Is.EqualTo(FieldMappingProtection.OutlookBody));
+                var full = new DDay.iCal.iCalendar();
+                var fullEvent = new DDay.iCal.Event { UID = "field-test", Description = "complete" };
+                full.Events.Add(fullEvent);
+                reopened.PrepareOutbound(full, reduced, config);
+                FieldMappingProtection.ProtectBeforeOutbound(full);
+                Assert.That(new FieldMappingProtection(path).Get(fullEvent), Is.EqualTo(FieldMappingProtection.OutlookBody));
+                FieldMappingProtection.CommitOutbound(full);
+                Assert.That(new FieldMappingProtection(path).Get(fullEvent), Is.Zero);
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(directory)) System.IO.Directory.Delete(directory, true);
+            }
+        }
+
+        [Test]
+        public void CalendarReductionRetainsCoreEventAndProtectionMarkers()
+        {
+            var calendar = new DDay.iCal.iCalendar();
+            var start = new DateTime(2026, 12, 17, 10, 0, 0, DateTimeKind.Utc);
+            var item = new DDay.iCal.Event
+            {
+                UID = "size-test", Summary = "meeting", Location = "Room 1",
+                Start = new DDay.iCal.iCalDateTime(start), End = new DDay.iCal.iCalDateTime(start.AddHours(1)),
+                Description = new string('中', 4000)
+            };
+            item.Properties.Add(new DDay.iCal.CalendarProperty("X-ALT-DESC", new string('h', 4000)));
+            calendar.Events.Add(item);
+            var serializer = new DDay.iCal.Serialization.iCalendar.iCalendarSerializer();
+            var result = CalDavSynchronizer.Implementation.CalDavRepository<int>.ReduceEventPayload(calendar, serializer, 1024);
+            Assert.That(Encoding.UTF8.GetByteCount(result), Is.LessThanOrEqualTo(1024));
+            Assert.That(item.Description.Length, Is.GreaterThan(0));
+            Assert.That(item.UID, Is.EqualTo("size-test"));
+            Assert.That(item.Summary, Is.EqualTo("meeting"));
+            Assert.That(item.Location, Is.EqualTo("Room 1"));
+            Assert.That(item.Start.Value, Is.EqualTo(start));
+            Assert.That(item.Properties.ContainsKey("X-ALT-DESC"), Is.False);
+            Assert.That(FieldMappingProtection.HasBodyMarker(item), Is.True);
+        }
+
         [Test]
         public void AttachmentHashDetectsContentChanges()
         {

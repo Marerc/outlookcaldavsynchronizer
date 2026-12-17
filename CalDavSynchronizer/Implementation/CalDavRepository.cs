@@ -236,7 +236,11 @@ namespace CalDavSynchronizer.Implementation
                 }
                 catch (WebDavClientException ex)
                 {
-                    if (_deleteAndCreateOnUpdateError403 && ex.StatusCode == System.Net.HttpStatusCode.Forbidden && _entityType != CalDavRepository.EntityType.Event)
+                    if (_deleteAndCreateOnUpdateError403 && ex.StatusCode == System.Net.HttpStatusCode.Forbidden &&
+                        (_entityType != CalDavRepository.EntityType.Event ||
+                         (!FieldMappingProtection.HasProtectedFields(updatedEntity) &&
+                          !ManagedEventAttachments.HasPendingAttachments(updatedEntity) &&
+                          !updatedEntity.Events.Any(e => e.Attachments.Count > 0))))
                     {
                         s_logger.Warn("Server returned '403' ('Forbidden') for update, trying Delete and Recreate instead...");
                         logger.LogWarning("Server returned '403' ('Forbidden') for update, trying Delete and Recreate instead...");

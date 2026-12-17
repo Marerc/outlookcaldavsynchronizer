@@ -1,3 +1,11 @@
 # Experimental outbound sync controls
 
 All numeric limits default to zero (disabled). Recipient threshold is inclusive. Category matching ignores case. Plain body/HTML limits omit content rather than truncating Unicode. Whole resource limit rejects upload; it does not drop recurrence exceptions. Controls apply only to one-way Outlook-to-server modes; diagnostic logging is independent. Existing events may need to be resynchronized after changing mapping settings. Do not reset replication state without backup. Build output is unsigned and not an installer. Remaining work: progressive total-size fallback, custom property limits, persistent 507 backoff, profile conflict detection, installer signing and integration testing.
+
+
+## Conditional mapping v2
+
+- Mapping conditions are per-field, independent of synchronization direction. Lossy body/attendee writes retain source ownership, including across ordinary relation-cache rebuilds with stable UIDs. Recovery requires successful complete mapping from the source side.
+- ICS size is a soft target: remove optional HTML, then fit plain text to actual UTF-8 serialized size. Essential event and scheduling properties are retained. HTTP 507 is retried once with a smaller payload when a configured size target is enabled and reduction is possible.
+- Managed attachment mapping is opt-in. Attachment binary data is sent as RFC 8607 POST data, not embedded in ICS. Known managed IDs and SHA-256 hashes are reconciled on subsequent event changes; ambiguous or incomplete snapshots do not permit deletion. CID images are not deleted from Outlook on reverse mapping. Attachment failures remain non-blocking warnings. Explicit rate-limit rejection can be retried once with If-Match and a short Retry-After; unsupported POST is cached for the data access lifetime.
+- Attachment download uses the existing authenticated HTTPS client. Cross-origin URLs are limited to the fixed iCloud attachment gateway in the same iCloud realm. The gateway and RFC 8607 behavior still require actual-account integration testing. Recurrence-specific attachment mutation and failed-attachment scheduling independent of event changes remain outside the verified implementation.
