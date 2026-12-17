@@ -333,6 +333,208 @@ namespace CalDavSynchronizer.Implementation.Events
     }
 
 
+    // Profile-local metadata only; no event body, recipients or attachment bytes are persisted.
+    // Stored beside, rather than inside, the relation cache so clearing that cache does not
+    // silently remove protection from events with stable UIDs.
+    public sealed class FieldMappingProtection
+    {
+        public const int OutlookBody = 1;
+        public const int OutlookAttendees = 2;
+        public const int ServerBody = 4;
+        public const int ServerAttendees = 8;
+        private static readonly ILog Log = LogManager.GetLogger(typeof(FieldMappingProtection));
+        private readonly string _path;
+        private readonly object _gate = new object();
+        private readonly Dictionary<string, int> _states = new Dictionary<string, int>(StringComparer.Ordinal);
+        private sealed class Outgoing
+        {
+            public FieldMappingProtection Store;
+            public HashSet<string> ServerOwnedBodies = new HashSet<string>(StringComparer.Ordinal);
+        }
+        private sealed class Incoming
+        {
+            public FieldMappingProtection Store;
+            public Dictionary<string, int> Changes;
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, Outgoing> OutgoingWrites =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<IICalendar, Outgoing>();
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IEvent, Incoming> IncomingFields =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<IEvent, Incoming>();
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IAppointmentItemWrapper, Incoming> IncomingWrites =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<IAppointmentItemWrapper, Incoming>();
+
+        public FieldMappingProtection(string path)
+        {
+            _path = path;
+            if (!string.IsNullOrEmpty(path) && System.IO.File.Exists(path))
+            {
+                foreach (var line in System.IO.File.ReadAllLines(path))
+                {
+                    var parts = line.Split(' ');
+                    int value;
+                    if (parts.Length != 2 || !int.TryParse(parts[1], out value) || value < 1 || value > 15)
+                        throw new System.IO.InvalidDataException("Invalid event field protection state.");
+                    _states[parts[0]] = value;
+                }
+            }
+        }
+
+        private static string Key(IEvent item)
+        {
+            var recurrence = item.RecurrenceID == null ? "" : item.RecurrenceID.Value.ToString("o", CultureInfo.InvariantCulture);
+            return ManagedEventAttachments.HashBytes(System.Text.Encoding.UTF8.GetBytes(item.UID ?? "")) + ":" +
+                ManagedEventAttachments.HashBytes(System.Text.Encoding.UTF8.GetBytes(recurrence));
+        }
+
+        public int Get(IEvent item)
+        {
+            lock (_gate)
+            {
+                int value;
+                return _states.TryGetValue(Key(item), out value) ? value : 0;
+            }
+        }
+
+        public static int Transition(int oldState, int outlookFlag, int serverFlag, bool outlookToServer, bool lossy)
+        {
+            int source = outlookToServer ? outlookFlag : serverFlag;
+            int destination = outlookToServer ? serverFlag : outlookFlag;
+            if ((oldState & destination) != 0)
+                return oldState;
+            return lossy ? oldState | source : oldState & ~source;
+        }
+
+        public static bool HasBodyMarker(IEvent item)
+        {
+            return item.Properties.ContainsKey("X-CDS-OMITTED-BODY") ||
+                item.Properties.ContainsKey("X-CDS-OMITTED-RICH-BODY");
+        }
+
+        private void Persist(Dictionary<string, int> changes)
+        {
+            lock (_gate)
+            {
+                var updated = new Dictionary<string, int>(_states, StringComparer.Ordinal);
+                foreach (var change in changes)
+                {
+                    if (change.Value == 0)
+                        updated.Remove(change.Key);
+                    else
+                        updated[change.Key] = change.Value;
+                }
+                if (!string.IsNullOrEmpty(_path))
+                {
+                    var temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        var directory = System.IO.Path.GetDirectoryName(_path);
+                        if (!string.IsNullOrEmpty(directory))
+                            System.IO.Directory.CreateDirectory(directory);
+                        System.IO.File.WriteAllLines(temp, updated.Select(p => p.Key + " " + p.Value.ToString(CultureInfo.InvariantCulture)));
+                        if (System.IO.File.Exists(_path))
+                            System.IO.File.Replace(temp, _path, null);
+                        else
+                            System.IO.File.Move(temp, _path);
+                    }
+                    finally
+                    {
+                        if (System.IO.File.Exists(temp))
+                            System.IO.File.Delete(temp);
+                    }
+                }
+                _states.Clear();
+                foreach (var pair in updated)
+                    _states.Add(pair.Key, pair.Value);
+            }
+        }
+
+        public void PrepareOutbound(IICalendar calendar, IICalendar existing)
+        {
+            var pending = new Outgoing { Store = this };
+            foreach (var item in calendar.Events)
+            {
+                int state = Get(item);
+                var remote = existing.Events.FirstOrDefault(e => Key(e) == Key(item));
+                if ((state & ServerBody) != 0)
+                {
+                    pending.ServerOwnedBodies.Add(Key(item));
+                    if (remote != null)
+                    {
+                        item.Description = remote.Description;
+                        item.Properties.Remove("X-ALT-DESC");
+                        if (remote.Properties.ContainsKey("X-ALT-DESC"))
+                            item.Properties.Add(remote.Properties["X-ALT-DESC"]);
+                    }
+                    item.Properties.Remove("X-CDS-OMITTED-BODY");
+                    item.Properties.Remove("X-CDS-OMITTED-RICH-BODY");
+                }
+                if ((state & ServerAttendees) != 0 && remote != null)
+                {
+                    item.Attendees = remote.Attendees;
+                    item.Organizer = remote.Organizer;
+                    item.Properties.Remove("X-CDS-OMITTED-ATTENDEES");
+                }
+            }
+            OutgoingWrites.Remove(calendar);
+            OutgoingWrites.Add(calendar, pending);
+        }
+
+        public static bool IsServerOwnedBody(IICalendar calendar, IEvent item)
+        {
+            Outgoing pending;
+            return OutgoingWrites.TryGetValue(calendar, out pending) && pending.ServerOwnedBodies.Contains(Key(item));
+        }
+
+        public static void CommitOutbound(IICalendar calendar)
+        {
+            Outgoing pending;
+            if (!OutgoingWrites.TryGetValue(calendar, out pending))
+                return;
+            var changes = new Dictionary<string, int>();
+            foreach (var item in calendar.Events)
+            {
+                var state = pending.Store.Get(item);
+                state = Transition(state, OutlookBody, ServerBody, true, HasBodyMarker(item));
+                state = Transition(state, OutlookAttendees, ServerAttendees, true, item.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES"));
+                changes[Key(item)] = state;
+            }
+            pending.Store.Persist(changes);
+            OutgoingWrites.Remove(calendar);
+        }
+
+        public void StageIncoming(IEvent item, int state)
+        {
+            IncomingFields.Remove(item);
+            IncomingFields.Add(item, new Incoming { Store = this, Changes = new Dictionary<string, int> { { Key(item), state } } });
+        }
+
+        public void PrepareIncoming(IICalendar calendar, IAppointmentItemWrapper wrapper)
+        {
+            var changes = new Dictionary<string, int>();
+            foreach (var item in calendar.Events)
+            {
+                Incoming incoming;
+                if (IncomingFields.TryGetValue(item, out incoming))
+                {
+                    foreach (var pair in incoming.Changes)
+                        changes[pair.Key] = pair.Value;
+                    IncomingFields.Remove(item);
+                }
+            }
+            IncomingWrites.Remove(wrapper);
+            IncomingWrites.Add(wrapper, new Incoming { Store = this, Changes = changes });
+        }
+
+        public static void CommitIncoming(IAppointmentItemWrapper wrapper)
+        {
+            Incoming pending;
+            if (!IncomingWrites.TryGetValue(wrapper, out pending))
+                return;
+            pending.Store.Persist(pending.Changes);
+            IncomingWrites.Remove(wrapper);
+        }
+    }
+
     public class EventEntityMapper : IEntityMapper<IAppointmentItemWrapper, IICalendar, IEventSynchronizationContext>
     {
         private static readonly ILog s_logger = LogManager.GetLogger(MethodInfo.GetCurrentMethod().DeclaringType);
@@ -362,6 +564,7 @@ namespace CalDavSynchronizer.Implementation.Events
         private readonly DocumentConverter _documentConverter;
         private readonly ICalendarResourceResolver _calendarResourceResolver;
         private readonly CalDavDataAccess _managedAttachmentAccess;
+        private readonly FieldMappingProtection _fieldProtection;
 
         public EventEntityMapper(
             string outlookEmailAddress,
@@ -372,10 +575,11 @@ namespace CalDavSynchronizer.Implementation.Events
             EventMappingConfiguration configuration,
             ITimeZone configuredEventTimeZoneOrNull,
             IOutlookTimeZones outlookTimeZones,
-            ICalendarResourceResolver calendarResourceResolver, bool allowOutboundLimits = false, CalDavDataAccess managedAttachmentAccess = null)
+            ICalendarResourceResolver calendarResourceResolver, bool allowOutboundLimits = false, CalDavDataAccess managedAttachmentAccess = null, FieldMappingProtection fieldProtection = null)
         {
             _calendarResourceResolver = calendarResourceResolver ?? throw new ArgumentNullException(nameof(calendarResourceResolver));
             _managedAttachmentAccess = managedAttachmentAccess;
+            _fieldProtection = fieldProtection ?? new FieldMappingProtection(null);
             _outlookEmailAddress = outlookEmailAddress;
             _configuration = configuration;
             _allowOutboundLimits = allowOutboundLimits;
@@ -499,6 +703,7 @@ namespace CalDavSynchronizer.Implementation.Events
                 newTargetCalender.Events[i].Sequence = newSequenceNumber;
             }
 
+            _fieldProtection.PrepareOutbound(newTargetCalender, existingTargetCalender);
             if (_configuration.MapAttachments)
                 ManagedEventAttachments.Collect(sourceWrapper.Inner, newTargetCalender, _configuration, logger);
             if (_configuration.LogMappingPerformance)
@@ -2017,6 +2222,7 @@ namespace CalDavSynchronizer.Implementation.Events
             var mapped = Map2To1(sourceMasterEvent, sourceExceptionEvents, target, false, logger, context);
             if (_configuration.MapAttachments)
                 await ManagedEventAttachments.Import(sourceMasterEvent, mapped.Inner, _configuration, _managedAttachmentAccess, logger);
+            _fieldProtection.PrepareIncoming(sourceCalendar, mapped);
             return mapped;
         }
 
@@ -2195,16 +2401,56 @@ namespace CalDavSynchronizer.Implementation.Events
 
             targetWrapper.Inner.Location = source.Location;
 
-            if (!ShouldProtectBody(source, targetWrapper.Inner))
+
+            var fieldState = _fieldProtection.Get(source);
+            var outlookBodyProtected = (fieldState & FieldMappingProtection.OutlookBody) != 0 || FieldMappingProtection.HasBodyMarker(source);
+            var serverBodyProtected = (fieldState & FieldMappingProtection.ServerBody) != 0;
+            if (_configuration.MapBody)
+            {
+                var localTooLarge = !serverBodyProtected && LocalBodyExceedsLimit(targetWrapper.Inner);
+                var remoteTooLarge = RemoteBodyExceedsLimit(source);
+                if (outlookBodyProtected || localTooLarge)
+                {
+                    fieldState = (fieldState & ~FieldMappingProtection.ServerBody) | FieldMappingProtection.OutlookBody;
+                    logger.LogWarning("Preserving Outlook body excluded by conditional mapping.");
+                }
+                else if (remoteTooLarge)
+                {
+                    fieldState |= FieldMappingProtection.ServerBody;
+                    logger.LogWarning("Preserving server body excluded by conditional mapping.");
+                }
+                else
+                {
+                    MapBody2To1(source, targetWrapper.Inner, logger);
+                    fieldState &= ~FieldMappingProtection.ServerBody;
+                }
+            }
+            else if (!outlookBodyProtected && !serverBodyProtected)
                 MapBody2To1(source, targetWrapper.Inner, logger);
-            else
-                logger.LogWarning("Preserving Outlook body excluded by conditional mapping.");
 
             targetWrapper.Inner.Importance = CommonEntityMapper.MapPriority2To1(source.Priority);
 
-            var mapIncomingAttendees = _configuration.MapAttendees && !source.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES") && !ShouldSkipAttendees(targetWrapper.Inner, logger) && !ReachesRecipientLimit(source.Attendees.Count, _configuration.MaxRecipientCount);
-            if (mapIncomingAttendees)
-                MapAttendeesAndOrganizer2To1(source, targetWrapper.Inner, logger);
+            var outlookAttendeesProtected = (fieldState & FieldMappingProtection.OutlookAttendees) != 0 ||
+                source.Properties.ContainsKey("X-CDS-OMITTED-ATTENDEES");
+            var serverAttendeesProtected = (fieldState & FieldMappingProtection.ServerAttendees) != 0;
+            bool mapIncomingAttendees = false;
+            if (_configuration.MapAttendees)
+            {
+                var localExcluded = !serverAttendeesProtected && ShouldSkipAttendees(targetWrapper.Inner, logger);
+                var remoteExcluded = ReachesRecipientLimit(source.Attendees.Count, _configuration.MaxRecipientCount) ||
+                    MatchesSkipCategory(string.Join(",", source.Categories), _configuration.SkipAttendeesCategory);
+                if (outlookAttendeesProtected || localExcluded)
+                    fieldState = (fieldState & ~FieldMappingProtection.ServerAttendees) | FieldMappingProtection.OutlookAttendees;
+                else if (remoteExcluded)
+                    fieldState |= FieldMappingProtection.ServerAttendees;
+                else
+                {
+                    mapIncomingAttendees = true;
+                    MapAttendeesAndOrganizer2To1(source, targetWrapper.Inner, logger);
+                    fieldState &= ~FieldMappingProtection.ServerAttendees;
+                }
+            }
+            _fieldProtection.StageIncoming(source, fieldState);
 
 
             if (!isRecurrenceException)
@@ -2336,18 +2582,21 @@ namespace CalDavSynchronizer.Implementation.Events
             return omitted || ExceedsKiB(localBody, limit) || ExceedsKiB(remoteBody, limit);
         }
 
-        private bool ShouldProtectBody(IEvent source, AppointmentItem target)
+        private bool LocalBodyExceedsLimit(AppointmentItem target)
         {
-            if (!_configuration.MapBody)
-                return false;
-            if (ProtectBodyByCondition(source.Properties.ContainsKey("X-CDS-OMITTED-BODY") || source.Properties.ContainsKey("X-CDS-OMITTED-RICH-BODY"), target.Body, source.Description, _configuration.MaxBodyKiB))
+            if (ExceedsKiB(target.Body, _configuration.MaxBodyKiB))
                 return true;
             if (_configuration.MaxHtmlKiB <= 0)
                 return false;
             var rtf = target.RTFBody as byte[];
-            if (rtf != null && rtf.LongLength > (long)_configuration.MaxHtmlKiB * 1024)
-                return true;
-            return source.Properties.ContainsKey("X-ALT-DESC") && ExceedsKiB(Convert.ToString(source.Properties["X-ALT-DESC"].Value), _configuration.MaxHtmlKiB);
+            return rtf != null && rtf.LongLength > (long)_configuration.MaxHtmlKiB * 1024;
+        }
+
+        private bool RemoteBodyExceedsLimit(IEvent source)
+        {
+            return ExceedsKiB(source.Description, _configuration.MaxBodyKiB) ||
+                (source.Properties.ContainsKey("X-ALT-DESC") &&
+                 ExceedsKiB(Convert.ToString(source.Properties["X-ALT-DESC"].Value), _configuration.MaxHtmlKiB));
         }
 
         private void MapBody2To1(IEvent source, AppointmentItem target, IEntitySynchronizationLogger logger)

@@ -435,7 +435,8 @@ namespace CalDavSynchronizer.Scheduling
                 mappingParameters,
                 configuredEventTimeZoneOrNull,
                 _outlookSession.TimeZones,
-                new CalendarResourceResolver(calDavDataAccess), true, calDavDataAccess as CalDavDataAccess);
+                new CalendarResourceResolver(calDavDataAccess), true, calDavDataAccess as CalDavDataAccess,
+                new FieldMappingProtection(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(storageDataDirectory.TrimEnd('\\', '/')), "field-mapping-" + options.Id.ToString("N") + ".state")));
 
             var outlookEventRelationDataFactory = new OutlookEventRelationDataFactory();
 

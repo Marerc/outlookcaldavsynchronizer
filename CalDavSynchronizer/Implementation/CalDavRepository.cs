@@ -231,6 +231,7 @@ namespace CalDavSynchronizer.Implementation
                 try
                 {
                     var result = await WriteWithSizeRetry(updatedEntity, payload => _calDavDataAccess.TryUpdateEntity(entityId, entityVersion, payload));
+                    if (result != null) FieldMappingProtection.CommitOutbound(updatedEntity);
                     return await ManagedEventAttachments.Upload(_calDavDataAccess, updatedEntity, result, logger);
                 }
                 catch (WebDavClientException ex)
@@ -268,6 +269,7 @@ namespace CalDavSynchronizer.Implementation
                 const int maximumNameLength = 255;
                 var name = uid.Length <= maximumNameLength ? uid : Guid.NewGuid().ToString();
                 var result = await WriteWithSizeRetry(newCalendar, payload => _calDavDataAccess.CreateEntity(payload, name));
+                if (result != null) FieldMappingProtection.CommitOutbound(newCalendar);
                 return await ManagedEventAttachments.Upload(_calDavDataAccess, newCalendar, result, null);
             }
         }
@@ -319,7 +321,7 @@ namespace CalDavSynchronizer.Implementation
 
             foreach (var item in calendar.Events)
             {
-                if (item.Properties.ContainsKey("X-ALT-DESC"))
+                if (!FieldMappingProtection.IsServerOwnedBody(calendar, item) && item.Properties.ContainsKey("X-ALT-DESC"))
                 {
                     item.Properties.Remove("X-ALT-DESC");
                     if (!item.Properties.ContainsKey("X-CDS-OMITTED-RICH-BODY"))
@@ -332,9 +334,10 @@ namespace CalDavSynchronizer.Implementation
 
             // Preserve as much of the text as the actual escaped/folded serialization permits.
             var descriptions = calendar.Events.Select(e => e.Description ?? string.Empty).ToArray();
+            var protectedBodies = calendar.Events.Select(e => FieldMappingProtection.IsServerOwnedBody(calendar, e)).ToArray();
             for (var i = 0; i < calendar.Events.Count; i++)
             {
-                if (descriptions[i].Length == 0)
+                if (protectedBodies[i] || descriptions[i].Length == 0)
                     continue;
                 var item = calendar.Events[i];
                 if (!item.Properties.ContainsKey("X-CDS-OMITTED-BODY"))
@@ -351,6 +354,7 @@ namespace CalDavSynchronizer.Implementation
                     int mid = (low + high + 1) / 2;
                     for (var i = 0; i < descriptions.Length; i++)
                     {
+                        if (protectedBodies[i]) continue;
                         int length = (int)((long)descriptions[i].Length * mid / 1000);
                         if (length > 0 && length < descriptions[i].Length && char.IsHighSurrogate(descriptions[i][length - 1]))
                             length--;
@@ -363,7 +367,8 @@ namespace CalDavSynchronizer.Implementation
                 }
                 for (var i = 0; i < descriptions.Length; i++)
                 {
-                    int length = (int)((long)descriptions[i].Length * low / 1000);
+                    if (protectedBodies[i]) continue;
+                        int length = (int)((long)descriptions[i].Length * low / 1000);
                     if (length > 0 && length < descriptions[i].Length && char.IsHighSurrogate(descriptions[i][length - 1]))
                         length--;
                     calendar.Events[i].Description = descriptions[i].Substring(0, length);

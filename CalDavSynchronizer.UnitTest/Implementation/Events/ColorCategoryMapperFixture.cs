@@ -76,6 +76,35 @@ namespace CalDavSynchronizer.UnitTest.Implementation.Events
         }
 
         [Test]
+        public void ConflictingProfilesAreRejectedOnlyForPotentiallyDestructiveWriters()
+        {
+            var a = new Options { CalenderUrl = "https://calendar.example.com/work/", SynchronizationMode = CalDavSynchronizer.Implementation.SynchronizationMode.ReplicateOutlookIntoServer };
+            var b = new Options { CalenderUrl = "https://calendar.example.com/work", SynchronizationMode = CalDavSynchronizer.Implementation.SynchronizationMode.MergeInBothDirections };
+            Assert.That(CalDavSynchronizer.Ui.Options.ViewModels.OptionsCollectionViewModel.HasConflictingServerWriters(a, b), Is.True);
+            b.Inactive = true;
+            Assert.That(CalDavSynchronizer.Ui.Options.ViewModels.OptionsCollectionViewModel.HasConflictingServerWriters(a, b), Is.False);
+            b.Inactive = false;
+            b.CalenderUrl = "https://calendar.example.com/training/";
+            Assert.That(CalDavSynchronizer.Ui.Options.ViewModels.OptionsCollectionViewModel.HasConflictingServerWriters(a, b), Is.False);
+        }
+
+        [Test]
+        public void FieldProtectionCanRecoverOnlyFromOriginalSide()
+        {
+            int state = FieldMappingProtection.Transition(0, FieldMappingProtection.OutlookBody, FieldMappingProtection.ServerBody, true, true);
+            Assert.That(state, Is.EqualTo(FieldMappingProtection.OutlookBody));
+            state = FieldMappingProtection.Transition(state, FieldMappingProtection.OutlookBody, FieldMappingProtection.ServerBody, false, false);
+            Assert.That(state, Is.EqualTo(FieldMappingProtection.OutlookBody));
+            state = FieldMappingProtection.Transition(state, FieldMappingProtection.OutlookBody, FieldMappingProtection.ServerBody, true, false);
+            Assert.That(state, Is.Zero);
+            state = FieldMappingProtection.Transition(state, FieldMappingProtection.OutlookBody, FieldMappingProtection.ServerBody, false, true);
+            Assert.That(state, Is.EqualTo(FieldMappingProtection.ServerBody));
+            state = FieldMappingProtection.Transition(state, FieldMappingProtection.OutlookBody, FieldMappingProtection.ServerBody, true, false);
+            Assert.That(state, Is.EqualTo(FieldMappingProtection.ServerBody));
+            Assert.That(FieldMappingProtection.Transition(state, FieldMappingProtection.OutlookBody, FieldMappingProtection.ServerBody, false, false), Is.Zero);
+        }
+
+        [Test]
         public void AttachmentHashDetectsContentChanges()
         {
             Assert.That(ManagedEventAttachments.HashBytes(new byte[] {1, 2}), Is.EqualTo(ManagedEventAttachments.HashBytes(new byte[] {1, 2})));
