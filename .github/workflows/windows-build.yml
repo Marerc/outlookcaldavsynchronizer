@@ -1,7 +1,7 @@
 name: Windows custom build
 on:
   push:
-    branches: ['feature/sync-stability']
+    branches: ['feature/sync-stability', 'feature/conditional-mapping-v2']
   workflow_dispatch:
 permissions:
   contents: read
